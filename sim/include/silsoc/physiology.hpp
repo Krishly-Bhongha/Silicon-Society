@@ -26,6 +26,10 @@ struct BodyParams {
     // Extra reversible wear from computing hot: per degree above t_cool, at full compute use.
     // At t_hot with full use this adds one more rev_wear_rate per tick.
     double heat_wear_coef = (1.0 / 20000.0) / 60.0;
+    // Maintenance (proposed): spending energy removes reversible wear. Offsetting the
+    // base reversible wear rate (5e-5/tick) costs 0.05 energy/tick, ~9% of idle drain.
+    double maintain_efficiency = 1.0e-3;  // reversible wear removed per energy unit
+    double maintain_max = 10.0;           // energy one Maintain action spends at qty 1.0
 };
 
 struct ComputeParams {

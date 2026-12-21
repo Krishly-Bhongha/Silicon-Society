@@ -21,6 +21,11 @@ template <class T>
 nb::ndarray<nb::numpy, const T, nb::ndim<1>> view(const std::vector<T>& v) {
     return {v.data(), {v.size()}, nb::handle()};
 }
+// Writable 1-D view (action buffers: Python writes, C++ reads in apply_actions()).
+template <class T>
+nb::ndarray<nb::numpy, T, nb::ndim<1>> wview(std::vector<T>& v) {
+    return {v.data(), {v.size()}, nb::handle()};
+}
 }  // namespace
 
 NB_MODULE(_core, m) {
@@ -95,7 +100,9 @@ NB_MODULE(_core, m) {
         .def_rw("self_discharge", &BodyParams::self_discharge)
         .def_rw("irr_wear_rate", &BodyParams::irr_wear_rate)
         .def_rw("rev_wear_rate", &BodyParams::rev_wear_rate)
-        .def_rw("heat_wear_coef", &BodyParams::heat_wear_coef);
+        .def_rw("heat_wear_coef", &BodyParams::heat_wear_coef)
+        .def_rw("maintain_efficiency", &BodyParams::maintain_efficiency)
+        .def_rw("maintain_max", &BodyParams::maintain_max);
 
     nb::class_<ComputeParams>(m, "ComputeParams")
         .def(nb::init<>())
@@ -151,7 +158,44 @@ NB_MODULE(_core, m) {
         .def_ro("share_reclaimed", &EnergyLedger::share_reclaimed)
         .def_ro("deaths", &EnergyLedger::deaths)
         .def_ro("births", &EnergyLedger::births)
-        .def_ro("decisions", &EnergyLedger::decisions);
+        .def_ro("decisions", &EnergyLedger::decisions)
+        .def_ro("given_energy", &EnergyLedger::given_energy)
+        .def_ro("given_share", &EnergyLedger::given_share)
+        .def_ro("maintain_energy", &EnergyLedger::maintain_energy)
+        .def_ro("actions", &EnergyLedger::actions)
+        .def_ro("invalid_actions", &EnergyLedger::invalid_actions);
+
+    // ---- observation / action layout (one source of truth for C++ and the brains) ----
+    {
+        namespace L = silsoc::layout;
+        nb::module_ lm = m.def_submodule("obs_layout", "Observation and action layout.");
+#define LAYOUT(name) lm.attr(#name) = L::name
+        LAYOUT(kSelf); LAYOUT(kHost); LAYOUT(kNbr0); LAYOUT(kMaxNbr); LAYOUT(kAgent0);
+        LAYOUT(kMaxAgents); LAYOUT(kEntities); LAYOUT(kFeatures);
+        LAYOUT(kTypeSelf); LAYOUT(kTypeHost); LAYOUT(kTypeNbr); LAYOUT(kTypeAgent);
+        LAYOUT(kSelfEnergy); LAYOUT(kSelfShare); LAYOUT(kSelfWearRev); LAYOUT(kSelfWearIrr);
+        LAYOUT(kSelfAge); LAYOUT(kSelfDrain); LAYOUT(kSelfThinkTicks); LAYOUT(kSelfRecvEnergy);
+        LAYOUT(kSelfRecvShare);
+        LAYOUT(kHostIsPower); LAYOUT(kHostEnergy); LAYOUT(kHostCap); LAYOUT(kHostInflow);
+        LAYOUT(kHostTemp); LAYOUT(kHostSalvage); LAYOUT(kHostCrowd); LAYOUT(kHostTravel);
+        LAYOUT(kAgentAge); LAYOUT(kAgentWear); LAYOUT(kAgentMigrating); LAYOUT(kAgentGaveEnergy);
+        LAYOUT(kAgentGaveShare);
+        LAYOUT(kShareNorm); LAYOUT(kAgeNorm); LAYOUT(kDrainNorm); LAYOUT(kGiftNorm);
+        LAYOUT(kHostEnergyNorm); LAYOUT(kQtyBins);
+#undef LAYOUT
+        lm.attr("kQtyFrac") = nb::make_tuple(L::kQtyFrac[0], L::kQtyFrac[1], L::kQtyFrac[2], L::kQtyFrac[3]);
+        nb::enum_<L::Verb>(lm, "Verb")
+            .value("Noop", L::Verb::Noop)
+            .value("Harvest", L::Verb::Harvest)
+            .value("Move", L::Verb::Move)
+            .value("Give", L::Verb::Give)
+            .value("Maintain", L::Verb::Maintain)
+            .value("Reclaim", L::Verb::Reclaim)
+            .value("Count", L::Verb::Count);
+        nb::enum_<L::Item>(lm, "Item")
+            .value("Energy", L::Item::Energy)
+            .value("Share", L::Item::Share);
+    }
 
     constexpr auto ri = nb::rv_policy::reference_internal;
     nb::class_<World> world(m, "World");
@@ -163,6 +207,39 @@ NB_MODULE(_core, m) {
         .def("request_reclaim", &World::request_reclaim, nb::arg("agent"), nb::arg("share"))
         .def("set_decision_cost", &World::set_decision_cost, nb::arg("agent"), nb::arg("flops"))
         .def("think", &World::think)
+        .def("apply_actions", &World::apply_actions)
+        // Observation buffers: read-only views [max_agents, E, F], [max_agents, E].
+        .def_prop_ro("obs",
+                     [](World& w) {
+                         namespace L = silsoc::layout;
+                         return nb::ndarray<nb::numpy, const float, nb::ndim<3>>(
+                             w.obs().data(),
+                             {static_cast<std::size_t>(w.params().max_agents),
+                              static_cast<std::size_t>(L::kEntities),
+                              static_cast<std::size_t>(L::kFeatures)},
+                             nb::handle());
+                     }, ri)
+        .def_prop_ro("obs_mask",
+                     [](World& w) {
+                         return nb::ndarray<nb::numpy, const std::uint8_t, nb::ndim<2>>(
+                             w.obs_mask().data(),
+                             {static_cast<std::size_t>(w.params().max_agents),
+                              static_cast<std::size_t>(silsoc::layout::kEntities)},
+                             nb::handle());
+                     }, ri)
+        .def_prop_ro("obs_ids",
+                     [](World& w) {
+                         return nb::ndarray<nb::numpy, const std::uint64_t, nb::ndim<2>>(
+                             w.obs_ids().data(),
+                             {static_cast<std::size_t>(w.params().max_agents),
+                              static_cast<std::size_t>(silsoc::layout::kEntities)},
+                             nb::handle());
+                     }, ri)
+        // Action buffers: writable views [max_agents]; read by apply_actions().
+        .def_prop_ro("act_verb", [](World& w) { return wview(w.act_verb()); }, ri)
+        .def_prop_ro("act_target", [](World& w) { return wview(w.act_target()); }, ri)
+        .def_prop_ro("act_qty", [](World& w) { return wview(w.act_qty()); }, ri)
+        .def_prop_ro("act_item", [](World& w) { return wview(w.act_item()); }, ri)
         .def_prop_ro("genesis_done", &World::genesis_done)
         .def("harvest", &World::harvest, nb::arg("site"), nb::arg("amount"))
         .def("add_heat", &World::add_heat, nb::arg("site"), nb::arg("heat"))
@@ -207,6 +284,9 @@ NB_MODULE(_core, m) {
     AGENT_VIEW(progress);
     AGENT_VIEW(decided);
     AGENT_VIEW(reclaim_request);
+    AGENT_VIEW(harvest_request);
+    AGENT_VIEW(recv_energy);
+    AGENT_VIEW(recv_share);
 #undef SITE_VIEW
 #undef AGENT_VIEW
 }

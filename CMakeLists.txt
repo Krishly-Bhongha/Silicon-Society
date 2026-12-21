@@ -12,6 +12,7 @@ add_library(silsoc_core STATIC
     sim/src/rng.cpp
     sim/src/graph.cpp
     sim/src/world.cpp
+    sim/src/world_actions.cpp
     sim/src/physiology.cpp
 )
 target_include_directories(silsoc_core PUBLIC sim/include)

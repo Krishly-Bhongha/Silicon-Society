@@ -3,12 +3,16 @@
 // and agents' bodies living on those hosts.
 //
 // Tick order (one world tick):
-//   0. think()       - each agent spends its allocation on its pending decision
-//                      (slow thinking, 4.2); agents that finish get decided = 1
-//   1. agent phase   - brains run for decided agents; actions apply: agent_harvest,
-//                      start_move, request_reclaim; use_compute for other work (learning)
-//   2. physics phase - tick(): reclaims resolved, agent drain + wear + death,
-//                      migrations advance, energy inflow, heat shedding, ledger close
+//   0. think()         - each agent spends its allocation on its pending decision
+//                        (slow thinking, 4.2). An agent whose decision BEGINS this tick
+//                        gets a fresh observation row (a snapshot it will act on);
+//                        agents that finish get decided = 1.
+//   1. agent phase     - brains read obs rows of decided agents and write the action
+//                        buffers; apply_actions() applies them all in one call.
+//                        Spare allocation can go to other work via use_compute (learning).
+//   2. physics phase   - tick(): harvest, gift and reclaim requests resolved
+//                        simultaneously (no slot-order advantage), agent drain + wear +
+//                        death, migrations advance, energy inflow, heat shedding.
 //
 // Genesis: spawn_agent() is allowed only before the first think()/tick(). At that
 // moment the share supply closes: any share not handed out becomes salvage spread
@@ -16,7 +20,8 @@
 //
 // Energy bookkeeping (all checked by tests):
 //   hosts:   d(host stock)  = inflow - spilled - harvested
-//   agents:  d(agent store) = harvested + endowed - drained
+//   agents:  d(agent store) = harvested + endowed - drained   (gifts move energy between
+//            agents and cancel out; maintenance and reclaim energy are part of drained)
 //   heat:    d(heat)        = heat_added - heat_shed          (drained energy becomes heat)
 //   world:   d(hosts + agents + heat) = inflow + endowed - spilled - heat_shed
 // Compute shares: sum(agent shares) + sum(host salvage) == issued shares, always.
@@ -24,7 +29,9 @@
 #include <vector>
 
 #include "silsoc/graph.hpp"
+#include "silsoc/obs_layout.hpp"
 #include "silsoc/physiology.hpp"
+#include "silsoc/rng.hpp"
 
 namespace silsoc {
 
@@ -88,6 +95,18 @@ struct Agents {
     std::vector<double> progress;
     std::vector<std::uint8_t> decided;
     std::vector<double> reclaim_request;  // share requested this tick (resolved in tick())
+    std::vector<double> harvest_request;  // energy requested this tick (resolved in tick())
+    std::vector<double> recv_energy;      // energy received by gifts in the last tick
+    std::vector<double> recv_share;       // share received by gifts in the last tick
+};
+
+// One resolved transfer between two agents (kept for one tick so the receiver's
+// next observation can show who gave what).
+struct Gift {
+    int from = -1;
+    int to = -1;
+    double energy = 0;
+    double share = 0;
 };
 
 // Every unit of energy that enters, moves or leaves, for one tick.
@@ -103,9 +122,14 @@ struct EnergyLedger {
     double reclaim_energy = 0;    // energy paid to reclaim salvage (part of `drained`)
     double share_to_salvage = 0;  // share turned into salvage (death + wear)
     double share_reclaimed = 0;   // salvage turned back into owned share
+    double given_energy = 0;      // energy moved between agents by Give
+    double given_share = 0;       // share moved between agents by Give
+    double maintain_energy = 0;   // energy spent on maintenance (part of `drained`)
     std::int64_t deaths = 0;
     std::int64_t births = 0;
     std::int64_t decisions = 0;   // decisions completed
+    std::int64_t actions = 0;     // non-noop actions applied
+    std::int64_t invalid_actions = 0;  // actions that could not apply (bad/stale target, ...)
 };
 
 class World {
@@ -118,8 +142,16 @@ public:
     // transfer energy and share from parents instead. Returns the slot, or -1 if full.
     int spawn_agent(int site, double energy, double share);
 
-    // ---- agent-phase actions (return what actually happened) ----
-    // Move up to `amount` from the agent's host into its store (bounded by store space).
+    // ---- batched actions (the normal path: one call per tick) ----
+    // Applies the action buffers for every agent with decided == 1; other agents'
+    // entries are ignored (a thinking agent does nothing). Resets the buffers to Noop.
+    // Must be called after think() and before tick().
+    void apply_actions();
+
+    // ---- single-agent operations (tests, and used by apply_actions) ----
+    // Request up to `amount` from the agent's host (bounded by store space). Resolved
+    // simultaneously in tick(): contested stocks are split in proportion to requests.
+    // Returns the amount requested.
     double agent_harvest(int agent, double amount);
     // Begin migrating to an adjacent host. False if not adjacent, migrating or dead.
     bool start_move(int agent, int to_site);
@@ -158,8 +190,24 @@ public:
     const EnergyLedger& total_ledger() const { return total_; }
     std::uint64_t state_hash() const;
 
+    // ---- observation and action buffers (zero-copy views in Python) ----
+    std::vector<float>& obs() { return obs_; }                  // [max_agents][E][F]
+    std::vector<std::uint8_t>& obs_mask() { return obs_mask_; } // [max_agents][E]
+    std::vector<std::uint64_t>& obs_ids() { return obs_ids_; }  // [max_agents][E] agent ids
+    std::vector<std::int32_t>& act_verb() { return act_verb_; }
+    std::vector<std::int32_t>& act_target() { return act_target_; }
+    std::vector<std::int32_t>& act_qty() { return act_qty_; }
+    std::vector<std::int32_t>& act_item() { return act_item_; }
+
 private:
     bool valid_agent(int a) const;
+    void observe(int agent, const std::vector<std::vector<int>>& at_site);
+    void clear_observation(int agent);
+    void apply_one(int agent);
+    bool do_give(int agent, int target_row, int item, double frac);
+    void maintain(int agent, double frac);
+    void resolve_harvests();
+    void resolve_gifts();
     void apply_inflow(const Environment& env);
     void shed_heat(const Environment& env);
     void agents_physics();
@@ -175,6 +223,19 @@ private:
     std::uint64_t next_id_ = 1;
     bool genesis_done_ = false;
     bool thought_this_tick_ = false;
+    bool acted_this_tick_ = false;
+    Rng rng_actions_;  // subsampling co-located agents when more than 8 share a host
+
+    // Observation buffers + what each row referred to when it was written, so a
+    // decision made on a snapshot is applied to the same host/agent (or fails).
+    std::vector<float> obs_;
+    std::vector<std::uint8_t> obs_mask_;
+    std::vector<std::uint64_t> obs_ids_;
+    std::vector<std::int32_t> obs_nbr_host_;    // [max_agents][kMaxNbr]
+    std::vector<std::int32_t> obs_agent_slot_;  // [max_agents][kMaxAgents]
+    std::vector<std::int32_t> act_verb_, act_target_, act_qty_, act_item_;
+    std::vector<Gift> gifts_pending_;  // queued this tick, resolved in tick()
+    std::vector<Gift> gifts_last_;     // resolved last tick (visible in observations)
     EnergyLedger cur_, last_, total_;
 };
 

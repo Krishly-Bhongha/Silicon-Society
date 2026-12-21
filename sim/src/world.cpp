@@ -9,7 +9,8 @@
 
 namespace silsoc {
 
-World::World(const WorldParams& p) : params_(p), graph_(generate_graph(p.graph)) {
+World::World(const WorldParams& p)
+    : params_(p), graph_(generate_graph(p.graph)), rng_actions_(p.graph.seed, Stream::Actions) {
     const int n = graph_.n_sites();
     if (p.n_power_sites < 1 || p.n_power_sites > n) {
         throw std::invalid_argument("n_power_sites must be in [1, n_sites]");
@@ -40,6 +41,20 @@ World::World(const WorldParams& p) : params_(p), graph_(generate_graph(p.graph))
     agents_.progress.assign(m, 0.0);
     agents_.decided.assign(m, 0);
     agents_.reclaim_request.assign(m, 0.0);
+    agents_.harvest_request.assign(m, 0.0);
+    agents_.recv_energy.assign(m, 0.0);
+    agents_.recv_share.assign(m, 0.0);
+
+    using namespace layout;
+    obs_.assign(m * kEntities * kFeatures, 0.0f);
+    obs_mask_.assign(m * kEntities, 0);
+    obs_ids_.assign(m * kEntities, 0);
+    obs_nbr_host_.assign(m * kMaxNbr, -1);
+    obs_agent_slot_.assign(m * kMaxAgents, -1);
+    act_verb_.assign(m, 0);
+    act_target_.assign(m, 0);
+    act_qty_.assign(m, 0);
+    act_item_.assign(m, 0);
 
     Rng rng(p.graph.seed, Stream::Sites);
 
@@ -109,6 +124,10 @@ int World::spawn_agent(int site, double energy, double share) {
     agents_.progress[slot] = 0;
     agents_.decided[slot] = 0;
     agents_.reclaim_request[slot] = 0;
+    agents_.harvest_request[slot] = 0;
+    agents_.recv_energy[slot] = 0;
+    agents_.recv_share[slot] = 0;
+    clear_observation(slot);
     cur_.endowed += energy;
     return slot;
 }
@@ -133,6 +152,8 @@ void World::kill(int a) {
     agents_.progress[a] = 0;
     agents_.decided[a] = 0;
     agents_.reclaim_request[a] = 0;
+    agents_.harvest_request[a] = 0;
+    clear_observation(a);  // masked rows must never hold stale data (9.1)
     agents_.energy[a] = 0;
     agents_.alive[a] = 0;
     agents_.dest[a] = -1;
@@ -145,11 +166,10 @@ void World::kill(int a) {
 // agent-phase actions
 
 double World::agent_harvest(int a, double amount) {
-    if (!valid_agent(a) || agents_.dest[a] >= 0) return 0.0;  // migrating agents cannot work
+    if (!valid_agent(a) || agents_.dest[a] >= 0 || amount <= 0) return 0.0;  // migrating: no work
     const double space = std::max(0.0, params_.body.store_max - agents_.energy[a]);
-    const double taken = harvest(agents_.site[a], std::min(amount, space));
-    agents_.energy[a] += taken;
-    return taken;
+    agents_.harvest_request[a] = std::min(space, agents_.harvest_request[a] + amount);
+    return agents_.harvest_request[a];
 }
 
 bool World::start_move(int a, int to) {
@@ -191,9 +211,20 @@ void World::set_decision_cost(int a, double flops) {
 void World::think() {
     if (!genesis_done_) close_genesis();
     if (thought_this_tick_) throw std::logic_error("think() called twice in one tick");
+
+    // Who is at each host right now (ascending slot order). Built once; think() does
+    // not move agents, so every observation this tick sees the same snapshot.
+    std::vector<std::vector<int>> at_site(graph_.n_sites());
+    for (int a = 0; a < params_.max_agents; ++a) {
+        if (agents_.alive[a]) at_site[agents_.site[a]].push_back(a);
+    }
+
     for (int a = 0; a < params_.max_agents; ++a) {
         agents_.decided[a] = 0;
         if (!agents_.alive[a] || agents_.dest[a] >= 0) continue;  // migrating: progress pauses
+        // A new decision begins: snapshot what the agent perceives now. It will act on
+        // this snapshot when the decision completes, however many ticks that takes.
+        if (agents_.progress[a] == 0.0) observe(a, at_site);
         const double need = agents_.decision_cost[a] - agents_.progress[a];
         const double room = std::max(0.0, allocation_flops(a) - agents_.flops_used[a]);
         if (room >= need) {
@@ -361,12 +392,15 @@ void World::shed_heat(const Environment& env) {
 
 void World::tick(const Environment& env) {
     if (!genesis_done_) close_genesis();
+    resolve_harvests();  // before gifts, so gift space accounts for harvested energy
+    resolve_gifts();
     resolve_reclaims();
     agents_physics();   // uses this tick's temperatures, before shedding
     apply_inflow(env);
     shed_heat(env);
     std::fill(agents_.decided.begin(), agents_.decided.end(), std::uint8_t{0});
     thought_this_tick_ = false;
+    acted_this_tick_ = false;
 
     last_ = cur_;
     total_.inflow += cur_.inflow;
@@ -380,9 +414,14 @@ void World::tick(const Environment& env) {
     total_.reclaim_energy += cur_.reclaim_energy;
     total_.share_to_salvage += cur_.share_to_salvage;
     total_.share_reclaimed += cur_.share_reclaimed;
+    total_.given_energy += cur_.given_energy;
+    total_.given_share += cur_.given_share;
+    total_.maintain_energy += cur_.maintain_energy;
     total_.deaths += cur_.deaths;
     total_.births += cur_.births;
     total_.decisions += cur_.decisions;
+    total_.actions += cur_.actions;
+    total_.invalid_actions += cur_.invalid_actions;
     cur_ = {};
     ++tick_;
 }
@@ -415,8 +454,29 @@ std::uint64_t World::state_hash() const {
     f.vec(agents_.progress);
     f.vec(agents_.decided);
     f.vec(agents_.reclaim_request);
-    const std::uint8_t flags[2] = {genesis_done_, thought_this_tick_};
+    f.vec(agents_.harvest_request);
+    f.vec(agents_.recv_energy);
+    f.vec(agents_.recv_share);
+    const std::uint8_t flags[3] = {genesis_done_, thought_this_tick_, acted_this_tick_};
     f.bytes(flags, sizeof flags);
+    f.bytes(rng_actions_.state(), 4 * sizeof(std::uint64_t));
+    f.vec(obs_);
+    f.vec(obs_mask_);
+    f.vec(obs_ids_);
+    f.vec(obs_nbr_host_);
+    f.vec(obs_agent_slot_);
+    f.vec(act_verb_);
+    f.vec(act_target_);
+    f.vec(act_qty_);
+    f.vec(act_item_);
+    for (const auto* list : {&gifts_pending_, &gifts_last_}) {
+        for (const Gift& g : *list) {
+            f.pod(g.from);
+            f.pod(g.to);
+            f.pod(g.energy);
+            f.pod(g.share);
+        }
+    }
     for (const EnergyLedger* l : {&cur_, &last_, &total_}) f.pod(*l);
     return f.h;
 }

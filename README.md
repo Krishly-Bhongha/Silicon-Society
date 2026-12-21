@@ -40,13 +40,20 @@ python scripts/sensor_probe.py 30    # live laptop sensors -> world inflow (try 
 | `sim/` | C++20 simulator: RNG, host graph, energy, heat, agent bodies, compute shares |
 | `sim/bindings/` | nanobind module `silsoc._core` (thin translation layer only) |
 | `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
+| `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
+| `silsoc/analysis/baselines.py` | Null-model policies (random, scripted forager), comparison only |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
 | `scripts/` | GPU check, sensor probe |
 
 ## Tick protocol
 
 ```
-world.think()          # agents spend compute on pending decisions (slow thinking)
-...brains + actions... # decided agents act; spare compute can go to learning
-world.tick(env)        # physics: reclaims, drain, wear, death, migration, inflow, heat
+world.think()          # agents spend compute on pending decisions (slow thinking);
+                       # agents starting a decision get a fresh observation snapshot
+...policy...           # decided agents' actions are written into the action buffers
+world.apply_actions()  # one call applies all of them
+world.tick(env)        # physics: harvests/gifts/reclaims resolved simultaneously,
+                       # drain, wear, death, migration, inflow, heat
 ```
+
+`SiliconEnv.step(policy)` does all four.

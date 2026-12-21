@@ -55,6 +55,9 @@ public:
     // Uniform integer in [0, n), unbiased (Lemire's rejection method).
     std::uint64_t below(std::uint64_t n);
 
+    // Raw state, for state hashing (a generator mid-stream is part of world state).
+    const std::uint64_t* state() const { return s_; }
+
 private:
     static constexpr std::uint64_t rotl(std::uint64_t x, int k) {
         return (x << k) | (x >> (64 - k));
