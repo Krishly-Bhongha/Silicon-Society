@@ -4,6 +4,12 @@ Version: 2026-12-21. Owner: Krish.
 Full design reasoning (living doc): https://claude.ai/artifact/AAyKzRZLgyeMt4kci4axAT
 This file supersedes `decisions.md`.
 
+> **Precedence (added 2026-12-22):** decisions made after this hand-off are recorded in
+> `DESIGN_STATUS.md`, which takes precedence where the two differ. Notable changes:
+> one live world per run (no lockstep replicas; replication by repeated seeds),
+> laptop coupling via battery level and GPU temperature confirmed ON, sites
+> interpreted as hosts with agent-buildable links later, and the CPU core layout.
+
 ---
 
 ## 0. How to use this file (read first, Claude Code)

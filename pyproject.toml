@@ -23,6 +23,7 @@ cmake.build-type = "Release"
 # Editable installs rebuild the C++ extension automatically on import.
 editable.mode = "redirect"
 editable.rebuild = true   # needs: pip install -e . --no-build-isolation
+editable.verbose = false  # don't print the MSBuild log on every import
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

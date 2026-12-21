@@ -15,6 +15,9 @@ Update this file whenever a decision changes. Last updated: 2026-12-21.
 - Per-tick drain D = (B_body + rho(T)·E_full)·(1 + a·w) + lambda·E_held + E_compute_used; zero energy is death (4.5).
 - World: ~128-site random geometric graph, degree <= 6, edge length sets travel time; heat as the only crowding cost (4.6).
 - **Interpretation (Krish, 2026-12-21):** sites are *hosts* (machines) and edges are *network links*; edge length is link latency. Moving = migrating the agent's process to another host; an agent mid-migration cannot compute. Energy, heat, salvage and Records live on hosts.
+- **One world per run (Krish, 2026-12-22):** no lockstep replicas. The population grows or shrinks through reproduction up to carrying capacity. Replication = repeating runs with different seeds (sequentially). Replaces the proposed lockstep replicas (5.4).
+- **Laptop coupling ON (Krish, 2026-12-22):** the world's weather follows GPU temperature (heat shedding) and battery level (inflow while unplugged), even though the simulation's own load moves both. Krish accepts this self-coupling knowingly: the world feels the laptop's real strain, including the strain it causes. Still negative feedback only (never perpetual motion); GPU power draw is still never an input. Everything is recorded in the trace, so runs stay replayable. Resolves former open question 7.
+- **CPU core layout (Krish, 2026-12-22):** main loop 1 core; logger process 1 core (Parquet, trace, checkpoints via a queue); null-model replay workers on spare cores (random / test-only scripted policies replaying the recorded trace, no GPU via CUDA_VISIBLE_DEVICES="", pinned cores, below-normal priority, 1 thread each); remainder for analysis and Windows. Worker setup is recorded in every run's metadata, because with coupling ON the side workload changes the live world's weather (battery drain, shared laptop heat pipes). Multi-threaded physics (hosts split across cores, fixed-order merges for determinism) is designed for but OFF until a benchmark shows physics is a real share of tick time. Crowding cost stays the in-world heat model; real core contention is not used as a cost (4.1: counted, not timed).
 - **Agent-buildable links (Krish, 2026-12-21):** in a later stage (3 to 4), agents can pay energy to build *new* links between hosts, with upkeep and decay, extending the Link structure (4.9). Not in stage 1. The initial graph stays world-generated.
 - Reward: +1 per tick alive plus a bonus per offspring; nothing else (4.7).
 - No maximum lifespan; wear makes upkeep rise with age (4.8).
@@ -29,7 +32,7 @@ Update this file whenever a decision changes. Last updated: 2026-12-21.
 - Brain: per-entity MLP + attention pooling + GRU {64..512} + factored heads; brain-size buckets (5.2).
 - Wear coefficient a = 1 (4.5).
 - Social memory: 32 slots x 32 floats, LRU (4.10).
-- C++20 simulator + nanobind + Python/PyTorch in one process; Parquet logging; YAML configs (5.4).
+- C++20 simulator + nanobind + Python/PyTorch in one process; Parquet logging; YAML configs (5.4). (Lockstep replicas dropped: one world per run, confirmed 2026-12-22.)
 - **Implementation choice (step 1):** build with scikit-build-core in editable mode; MSVC (VS Build Tools 2022) on Windows; `/fp:precise` for determinism.
 - **Implementation choice (step 1):** C++ logic is tested through the Python bindings with pytest; a separate C++ test framework is added only if a component cannot be exercised that way.
 - **Initial graph (step 2):** Euclidean MST (guarantees connectivity) + fill with links <= radius 0.15 under the degree cap; speed 0.05 per tick gives migrations of 1 to 4 ticks. Seed 0: mean degree 5.1, 59% of hosts at the cap.
@@ -40,6 +43,7 @@ Update this file whenever a decision changes. Last updated: 2026-12-21.
   - inflow_total = 250/tick: ~2x the drain of 50 agents at half compute use, ~1.3x at full use.
   - heat_capacity = 13: ~10 agents computing flat out at one host would reach t_hot. Measured: 5 agents reach ~58 C; heat is then capped by the host's energy inflow.
   - Reversible wear base rate = irreversible rate (1/20000 per tick); computing hot adds up to one more rate at t_hot.
+- **Agent slots:** max_agents = 1024 fixed slots (~20x headroom over the ~50 carrying capacity) so one world can absorb population growth; buffers never reallocate.
 - **Physics choices (step 4):** all drained energy becomes heat at the agent's host (the origin host while migrating); migrating agents cannot harvest or compute; dead agents' shares become salvage at their host.
 - **Null baseline observed (step 4):** 50 random-acting agents decline to 3 by tick 3000 (power on only 12/128 hosts).
 - **Compute shares (step 5):**
@@ -49,6 +53,14 @@ Update this file whenever a decision changes. Last updated: 2026-12-21.
   - Slow thinking mechanism: each agent has a decision cost F (from its brain); think() spends its allocation on the pending decision; it acts every ceil(F / allocation) ticks; progress pauses while migrating. No fractional carry-over: allocation left in the tick a decision completes is free for other work (learning), then expires.
   - **While still thinking, an agent does nothing** (no repeat-last-action default). Chosen as the default 2026-12-21; Krish did not object.
   - Tick protocol: think() -> brains + actions + learning compute -> tick() physics.
+- **Sensors (step 6):**
+  - Readers: Win32 GetSystemPowerStatus (charger, battery %, battery saver), effective power mode notifications, NVML (GPU temp, power draw, enforced limit). Sampled by a background thread every 100 ms; each tick reads the cached value and the trace records it.
+  - Inflow mapping (proposed values): charger = 1.0; on battery = 0.6 x battery level; times power-mode factor (BatterySaver 0.5, BetterBattery 0.75, Balanced 0.9, others 1.0, unknown 0.9); battery saver caps the factor at 0.5.
+  - Heat shedding: shed_scale 1.0 at GPU <= 50 C, falling linearly to 0.5 at 87 C.
+  - GPU power draw and power limit are logged, never inputs (structurally enforced and tested).
+  - Traces: Parquet with raw readings + mapped Environment + mapping parameters; replay re-verifies the mapping; one trace can drive any number of replays (other seeds, null-model baselines).
+  - Coupling switches `use_battery_level` and `use_gpu_temperature` default ON (confirmed); OFF is available as a separate experimental condition.
+- **Free-running ticks (2026-12-22):** the loop runs as fast as the hardware allows (no throttling). All physics is per tick, so behaviour does not depend on tick duration. Sensors update on wall-clock time (100 ms), so the laptop climate's speed in ticks scales with simulation speed; every run logs wall-clock ticks/s in its metadata so this is comparable across runs.
 - **Known issue (fix in step 7):** agent_harvest applies immediately in slot order, so at a contested host lower slots harvest first. Must become simultaneous proportional resolution like reclaims before any learning run.
 
 ## Open (ask Krish, one at a time)

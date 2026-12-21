@@ -42,7 +42,11 @@ struct WorldParams {
     double heat_capacity = 13.0;         // heat units per degree above ambient
     double shed_rate = 0.05;             // fraction of heat shed per tick at shed_scale 1
     double ambient = 25.0;               // ambient temperature (degrees)
-    int max_agents = 256;                // fixed slot capacity (buffers never reallocate)
+    // Fixed slot capacity (buffers never reallocate, so zero-copy views stay valid).
+    // One world per run with a population that grows through reproduction: carrying
+    // capacity is ~50 at default inflow, so 1024 leaves ~20x headroom. Raise it together
+    // with inflow_total and budget_flops for bigger societies.
+    int max_agents = 1024;
     BodyParams body;
     ComputeParams compute;
 };

@@ -1,11 +1,14 @@
 # Silicon Society
 
-A closed computational world where ~50 agents with their own neural networks survive by
-turning (laptop-coupled) energy into compute, paying the real FLOPs their brains use.
+A closed computational world where agents with their own neural networks survive by
+turning laptop-coupled energy into compute, paying the real FLOPs their brains use.
 Research question: how do intelligence, cooperation, competition and economic organization
 emerge when computation itself is scarce?
 
-Design: `IMPLEMENTATION_HANDOFF.md`. Decision status: `DESIGN_STATUS.md`.
+- Design: `IMPLEMENTATION_HANDOFF.md`. Decisions since then (take precedence): `DESIGN_STATUS.md`.
+- One live world per run; replication by repeating runs with different seeds.
+- The world's weather follows the laptop: charger, battery level, Windows power mode,
+  battery saver, GPU temperature. Every tick's readings are recorded, so any run replays exactly.
 
 ## Setup (Windows, PowerShell)
 
@@ -25,6 +28,25 @@ Always activate the venv first: editing a `.cpp` file triggers an automatic rebu
 ## Checks
 
 ```powershell
-python -m pytest -q              # all tests
-python scripts/check_cuda.py     # GPU sanity check
+python -m pytest -q                  # all tests
+python scripts/check_cuda.py         # GPU sanity check
+python scripts/sensor_probe.py 30    # live laptop sensors -> world inflow (try unplugging)
+```
+
+## Layout so far
+
+| Path | What it is |
+| --- | --- |
+| `sim/` | C++20 simulator: RNG, host graph, energy, heat, agent bodies, compute shares |
+| `sim/bindings/` | nanobind module `silsoc._core` (thin translation layer only) |
+| `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
+| `tests/` | pytest suite: conservation, determinism, calibration, replay |
+| `scripts/` | GPU check, sensor probe |
+
+## Tick protocol
+
+```
+world.think()          # agents spend compute on pending decisions (slow thinking)
+...brains + actions... # decided agents act; spare compute can go to learning
+world.tick(env)        # physics: reclaims, drain, wear, death, migration, inflow, heat
 ```
