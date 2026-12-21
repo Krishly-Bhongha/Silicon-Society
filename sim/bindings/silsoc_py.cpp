@@ -1,0 +1,197 @@
+// nanobind module: the only place where C++ meets Python.
+// Keep this file thin: it translates types and nothing else.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/tuple.h>
+
+#include "silsoc/graph.hpp"
+#include "silsoc/rng.hpp"
+#include "silsoc/version.hpp"
+#include "silsoc/world.hpp"
+
+namespace nb = nanobind;
+using namespace silsoc;
+
+namespace {
+// Read-only NumPy view onto a std::vector owned by a C++ object. No copy: the
+// array aliases C++ memory, and reference_internal keeps the owner alive.
+template <class T>
+nb::ndarray<nb::numpy, const T, nb::ndim<1>> view(const std::vector<T>& v) {
+    return {v.data(), {v.size()}, nb::handle()};
+}
+}  // namespace
+
+NB_MODULE(_core, m) {
+    m.doc() = "Silicon Society simulator core (C++).";
+
+    m.def("build_info", &build_info);
+
+    // Accepts a contiguous 1-D float32 CPU array and fills it in place (zero copy).
+    // .noconvert() is essential for every OUTPUT buffer: without it nanobind
+    // silently converts e.g. float64 into a temporary float32 copy, C++ writes
+    // into the temporary, and the caller's array is never touched.
+    m.def(
+        "fill_iota",
+        [](nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu> out, float start) {
+            fill_iota({out.data(), out.shape(0)}, start);
+        },
+        nb::arg("out").noconvert(), nb::arg("start") = 0.0f);
+
+    // ---- RNG (exposed for testing against a reference implementation) ----
+    nb::enum_<Stream>(m, "Stream")
+        .value("Graph", Stream::Graph)
+        .value("Sites", Stream::Sites)
+        .value("Agents", Stream::Agents)
+        .value("Chemistry", Stream::Chemistry)
+        .value("Actions", Stream::Actions);
+
+    nb::class_<Rng>(m, "Rng")
+        .def(nb::init<std::uint64_t, Stream>(), nb::arg("seed"), nb::arg("stream"))
+        .def("next_u64", &Rng::next_u64)
+        .def("uniform01", &Rng::uniform01)
+        .def("below", &Rng::below, nb::arg("n"));
+
+    // ---- Graph ----
+    nb::class_<GraphParams>(m, "GraphParams")
+        .def(nb::init<>())
+        .def_rw("seed", &GraphParams::seed)
+        .def_rw("n_sites", &GraphParams::n_sites)
+        .def_rw("radius", &GraphParams::radius)
+        .def_rw("max_degree", &GraphParams::max_degree)
+        .def_rw("speed", &GraphParams::speed);
+
+    nb::class_<Graph>(m, "Graph")
+        .def_prop_ro("n_sites", &Graph::n_sites)
+        .def_ro("x", &Graph::x)
+        .def_ro("y", &Graph::y)
+        .def_prop_ro("edges",
+                     [](const Graph& g) {
+                         std::vector<std::tuple<int, int, double>> out;
+                         out.reserve(g.edges.size());
+                         for (const Edge& e : g.edges) out.emplace_back(e.a, e.b, e.length);
+                         return out;
+                     })
+        .def_ro("travel_ticks", &Graph::travel_ticks)
+        .def_ro("offsets", &Graph::offsets)
+        .def_ro("nbr", &Graph::nbr)
+        .def("degree", &Graph::degree)
+        .def("hash", &Graph::hash)
+        .def("is_connected", [](const Graph& g) { return is_connected(g); });
+
+    m.def("generate_graph", &generate_graph, nb::arg("params"));
+
+    // ---- World (step 3: hosts, energy, heat; step 4: agent bodies) ----
+    nb::class_<BodyParams>(m, "BodyParams")
+        .def(nb::init<>())
+        .def_rw("store_max", &BodyParams::store_max)
+        .def_rw("body_drain", &BodyParams::body_drain)
+        .def_rw("rho_cool", &BodyParams::rho_cool)
+        .def_rw("rho_hot", &BodyParams::rho_hot)
+        .def_rw("t_cool", &BodyParams::t_cool)
+        .def_rw("t_hot", &BodyParams::t_hot)
+        .def_rw("wear_a", &BodyParams::wear_a)
+        .def_rw("self_discharge", &BodyParams::self_discharge)
+        .def_rw("irr_wear_rate", &BodyParams::irr_wear_rate)
+        .def_rw("rev_wear_rate", &BodyParams::rev_wear_rate)
+        .def_rw("heat_wear_coef", &BodyParams::heat_wear_coef);
+
+    nb::class_<ComputeParams>(m, "ComputeParams")
+        .def(nb::init<>())
+        .def_rw("budget_flops", &ComputeParams::budget_flops)
+        .def_rw("energy_per_flop", &ComputeParams::energy_per_flop);
+
+    nb::class_<Drain>(m, "Drain")
+        .def_ro("idle", &Drain::idle)
+        .def_ro("leak", &Drain::leak)
+        .def_ro("compute", &Drain::compute)
+        .def_prop_ro("total", &Drain::total);
+    m.def("idle_fraction", &idle_fraction, nb::arg("params"), nb::arg("temperature"));
+    m.def("compute_drain", &compute_drain, nb::arg("params"), nb::arg("temperature"),
+          nb::arg("e_full"), nb::arg("wear"), nb::arg("e_held"), nb::arg("e_compute_used"));
+
+    nb::class_<WorldParams>(m, "WorldParams")
+        .def(nb::init<>())
+        .def_rw("max_agents", &WorldParams::max_agents)
+        .def_rw("body", &WorldParams::body)
+        .def_rw("compute", &WorldParams::compute)
+        .def_rw("graph", &WorldParams::graph)
+        .def_rw("n_power_sites", &WorldParams::n_power_sites)
+        .def_rw("inflow_total", &WorldParams::inflow_total)
+        .def_rw("power_capacity_ticks", &WorldParams::power_capacity_ticks)
+        .def_rw("heat_capacity", &WorldParams::heat_capacity)
+        .def_rw("shed_rate", &WorldParams::shed_rate)
+        .def_rw("ambient", &WorldParams::ambient);
+
+    nb::class_<Environment>(m, "Environment")
+        .def(nb::init<>())
+        .def("__init__",
+             [](Environment* e, double inflow_scale, double shed_scale) {
+                 new (e) Environment{inflow_scale, shed_scale};
+             },
+             nb::arg("inflow_scale") = 1.0, nb::arg("shed_scale") = 1.0)
+        .def_rw("inflow_scale", &Environment::inflow_scale)
+        .def_rw("shed_scale", &Environment::shed_scale);
+
+    nb::class_<EnergyLedger>(m, "EnergyLedger")
+        .def_ro("inflow", &EnergyLedger::inflow)
+        .def_ro("spilled", &EnergyLedger::spilled)
+        .def_ro("harvested", &EnergyLedger::harvested)
+        .def_ro("heat_added", &EnergyLedger::heat_added)
+        .def_ro("heat_shed", &EnergyLedger::heat_shed)
+        .def_ro("endowed", &EnergyLedger::endowed)
+        .def_ro("drained", &EnergyLedger::drained)
+        .def_ro("flops", &EnergyLedger::flops)
+        .def_ro("deaths", &EnergyLedger::deaths)
+        .def_ro("births", &EnergyLedger::births);
+
+    constexpr auto ri = nb::rv_policy::reference_internal;
+    nb::class_<World> world(m, "World");
+    world.def(nb::init<const WorldParams&>(), nb::arg("params"))
+        .def("spawn_agent", &World::spawn_agent, nb::arg("site"), nb::arg("energy"), nb::arg("share"))
+        .def("agent_harvest", &World::agent_harvest, nb::arg("agent"), nb::arg("amount"))
+        .def("start_move", &World::start_move, nb::arg("agent"), nb::arg("to_site"))
+        .def("use_compute", &World::use_compute, nb::arg("agent"), nb::arg("flops"))
+        .def("harvest", &World::harvest, nb::arg("site"), nb::arg("amount"))
+        .def("add_heat", &World::add_heat, nb::arg("site"), nb::arg("heat"))
+        .def("tick", &World::tick, nb::arg("env") = Environment{})
+        .def("temperature", &World::temperature, nb::arg("site"))
+        .def("allocation_flops", &World::allocation_flops, nb::arg("agent"))
+        .def("e_full", &World::e_full, nb::arg("agent"))
+        .def("total_shares", &World::total_shares)
+        .def("state_hash", &World::state_hash)
+        .def_prop_ro("n_alive", &World::n_alive)
+        .def_prop_ro("tick_count", &World::tick_count)
+        .def_prop_ro("params", &World::params, ri)
+        .def_prop_ro("graph", &World::graph, ri)
+        .def_prop_ro("last_ledger", &World::last_ledger, ri)
+        .def_prop_ro("total_ledger", &World::total_ledger, ri);
+
+    // Zero-copy, read-only NumPy views of state columns: w.<name> for hosts,
+    // w.agent_<name> for agents.
+#define SITE_VIEW(name) \
+    world.def_prop_ro(#name, [](const World& w) { return view(w.sites().name); }, ri)
+#define AGENT_VIEW(name) \
+    world.def_prop_ro("agent_" #name, [](const World& w) { return view(w.agents().name); }, ri)
+    SITE_VIEW(energy);
+    SITE_VIEW(energy_cap);
+    SITE_VIEW(inflow_share);
+    SITE_VIEW(heat);
+    SITE_VIEW(salvage);
+    SITE_VIEW(is_power);
+    AGENT_VIEW(alive);
+    AGENT_VIEW(id);
+    AGENT_VIEW(energy);
+    AGENT_VIEW(share);
+    AGENT_VIEW(wear_rev);
+    AGENT_VIEW(wear_irr);
+    AGENT_VIEW(age);
+    AGENT_VIEW(site);
+    AGENT_VIEW(dest);
+    AGENT_VIEW(transit_left);
+    AGENT_VIEW(flops_used);
+    AGENT_VIEW(last_drain);
+#undef SITE_VIEW
+#undef AGENT_VIEW
+}

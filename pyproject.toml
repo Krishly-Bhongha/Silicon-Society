@@ -1,0 +1,28 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "silicon-society"
+version = "0.0.1"
+description = "A closed computational world where agents pay real FLOPs for thought."
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "pyyaml>=6", "pyarrow>=15"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+sensors = ["nvidia-ml-py>=12"]
+# torch is installed separately from the CUDA 12.8 index (RTX 50-series needs cu128+):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["silsoc"]
+cmake.build-type = "Release"
+# Editable installs rebuild the C++ extension automatically on import.
+editable.mode = "redirect"
+editable.rebuild = true   # needs: pip install -e . --no-build-isolation
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
