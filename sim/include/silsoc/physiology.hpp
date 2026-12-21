@@ -33,6 +33,15 @@ struct ComputeParams {
     // Energy units per FLOP. With B = 5e7, an average agent's E_full = 0.02*5e7*2.8e-6 = 2.8.
     // Step 6 replaces this with a value calibrated from the real GPU (joules/FLOP).
     double energy_per_flop = 2.8e-6;
+
+    // Compute cycle (4.3). Values proposed, not confirmed.
+    // Wear converts owned share into salvage at the agent's host: per tick an agent
+    // loses share * wear_share_loss * w. At w = 1 that is a half-life of ~7,000 ticks.
+    double wear_share_loss = 1.0e-4;
+    // Reclaiming salvage: at most this much share per agent per tick (an average dead
+    // agent's 0.02 share takes one agent 200 ticks), and energy per unit share reclaimed.
+    double reclaim_rate = 1.0e-4;
+    double reclaim_energy_per_share = 2000.0;  // 0.02 share costs 40 energy (~70 idle ticks)
 };
 
 // rho(T): linear between (t_cool, rho_cool) and (t_hot, rho_hot), flat outside.

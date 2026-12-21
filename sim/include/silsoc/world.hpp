@@ -3,9 +3,16 @@
 // and agents' bodies living on those hosts.
 //
 // Tick order (one world tick):
-//   1. agent phase   - actions apply immediately: agent_harvest, start_move, use_compute
-//   2. physics phase - tick(): agent drain + wear + death, migrations advance,
-//                      energy inflow at power hosts, heat shedding, ledger close
+//   0. think()       - each agent spends its allocation on its pending decision
+//                      (slow thinking, 4.2); agents that finish get decided = 1
+//   1. agent phase   - brains run for decided agents; actions apply: agent_harvest,
+//                      start_move, request_reclaim; use_compute for other work (learning)
+//   2. physics phase - tick(): reclaims resolved, agent drain + wear + death,
+//                      migrations advance, energy inflow, heat shedding, ledger close
+//
+// Genesis: spawn_agent() is allowed only before the first think()/tick(). At that
+// moment the share supply closes: any share not handed out becomes salvage spread
+// evenly over all hosts, and from then on owned + salvage == 1 exactly (4.2, 4.3).
 //
 // Energy bookkeeping (all checked by tests):
 //   hosts:   d(host stock)  = inflow - spilled - harvested
@@ -71,6 +78,12 @@ struct Agents {
     std::vector<std::int32_t> transit_left;  // ticks of migration remaining
     std::vector<double> flops_used;     // FLOPs used in the current tick
     std::vector<double> last_drain;     // energy drained last tick (observable by the agent)
+    // Slow thinking (4.2): FLOPs one decision costs (from the brain), progress toward the
+    // current decision, and whether a decision completed in this tick's think().
+    std::vector<double> decision_cost;
+    std::vector<double> progress;
+    std::vector<std::uint8_t> decided;
+    std::vector<double> reclaim_request;  // share requested this tick (resolved in tick())
 };
 
 // Every unit of energy that enters, moves or leaves, for one tick.
@@ -83,8 +96,12 @@ struct EnergyLedger {
     double heat_added = 0; // waste heat deposited
     double heat_shed = 0;  // heat radiated out of the world
     double flops = 0;      // FLOPs used by all agents
+    double reclaim_energy = 0;    // energy paid to reclaim salvage (part of `drained`)
+    double share_to_salvage = 0;  // share turned into salvage (death + wear)
+    double share_reclaimed = 0;   // salvage turned back into owned share
     std::int64_t deaths = 0;
     std::int64_t births = 0;
+    std::int64_t decisions = 0;   // decisions completed
 };
 
 class World {
@@ -104,6 +121,15 @@ public:
     bool start_move(int agent, int to_site);
     // Use FLOPs this tick, bounded by the allocation share*B. Returns FLOPs granted.
     double use_compute(int agent, double flops);
+    // Ask for up to `share` of the salvage at the agent's host (capped by reclaim_rate).
+    // Resolved simultaneously in tick(): competing requests at a host get proportional
+    // fractions, and energy is paid only for what was received.
+    double request_reclaim(int agent, double share);
+    // FLOPs one decision of this agent's brain costs (set by the brain, step 8).
+    void set_decision_cost(int agent, double flops);
+
+    // ---- think phase ----
+    void think();
 
     // ---- host-level operations (also used by the tests) ----
     double harvest(int site, double amount);  // take from a host stock (no agent)
@@ -122,7 +148,8 @@ public:
     double temperature(int site) const;
     double allocation_flops(int agent) const;   // share * B
     double e_full(int agent) const;             // energy to run the allocation flat out
-    double total_shares() const;                // owned + salvage
+    double total_shares() const;                // owned + salvage (+ unissued before genesis)
+    bool genesis_done() const { return genesis_done_; }
     const EnergyLedger& last_ledger() const { return last_; }
     const EnergyLedger& total_ledger() const { return total_; }
     std::uint64_t state_hash() const;
@@ -132,6 +159,8 @@ private:
     void apply_inflow(const Environment& env);
     void shed_heat(const Environment& env);
     void agents_physics();
+    void resolve_reclaims();
+    void close_genesis();
     void kill(int agent);
 
     WorldParams params_;
@@ -140,6 +169,8 @@ private:
     Agents agents_;
     std::int64_t tick_ = 0;
     std::uint64_t next_id_ = 1;
+    bool genesis_done_ = false;
+    bool thought_this_tick_ = false;
     EnergyLedger cur_, last_, total_;
 };
 

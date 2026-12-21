@@ -36,6 +36,10 @@ World::World(const WorldParams& p) : params_(p), graph_(generate_graph(p.graph))
     agents_.transit_left.assign(m, 0);
     agents_.flops_used.assign(m, 0.0);
     agents_.last_drain.assign(m, 0.0);
+    agents_.decision_cost.assign(m, 0.0);
+    agents_.progress.assign(m, 0.0);
+    agents_.decided.assign(m, 0);
+    agents_.reclaim_request.assign(m, 0.0);
 
     Rng rng(p.graph.seed, Stream::Sites);
 
@@ -69,6 +73,10 @@ bool World::valid_agent(int a) const {
 }
 
 int World::spawn_agent(int site, double energy, double share) {
+    if (genesis_done_) {
+        throw std::logic_error("spawn_agent: the share supply is closed after genesis "
+                               "(new agents come from reproduction, step 10)");
+    }
     if (site < 0 || site >= graph_.n_sites()) throw std::out_of_range("spawn_agent: bad site");
     if (energy < 0 || energy > params_.body.store_max) {
         throw std::invalid_argument("spawn_agent: energy must be in [0, store_max]");
@@ -97,14 +105,34 @@ int World::spawn_agent(int site, double energy, double share) {
     agents_.transit_left[slot] = 0;
     agents_.flops_used[slot] = 0;
     agents_.last_drain[slot] = 0;
+    agents_.decision_cost[slot] = 0;
+    agents_.progress[slot] = 0;
+    agents_.decided[slot] = 0;
+    agents_.reclaim_request[slot] = 0;
     cur_.endowed += energy;
     return slot;
+}
+
+void World::close_genesis() {
+    // The share supply closes: whatever was not handed out becomes salvage, spread
+    // evenly over all hosts. From now on shares are only ever moved, never minted.
+    double owned = 0, salv = 0;
+    for (double x : agents_.share) owned += x;
+    for (double x : sites_.salvage) salv += x;
+    const double unissued = std::max(0.0, 1.0 - owned - salv);
+    const int n = graph_.n_sites();
+    for (double& s : sites_.salvage) s += unissued / n;
+    genesis_done_ = true;
 }
 
 void World::kill(int a) {
     // Death (4.3): the agent's whole share becomes unowned salvage at its host.
     sites_.salvage[agents_.site[a]] += agents_.share[a];
+    cur_.share_to_salvage += agents_.share[a];
     agents_.share[a] = 0;
+    agents_.progress[a] = 0;
+    agents_.decided[a] = 0;
+    agents_.reclaim_request[a] = 0;
     agents_.energy[a] = 0;
     agents_.alive[a] = 0;
     agents_.dest[a] = -1;
@@ -143,6 +171,80 @@ double World::use_compute(int a, double flops) {
     const double granted = std::min(flops, room);
     agents_.flops_used[a] += granted;
     return granted;
+}
+
+double World::request_reclaim(int a, double share) {
+    if (!valid_agent(a) || agents_.dest[a] >= 0 || share <= 0) return 0.0;
+    const double cap = params_.compute.reclaim_rate;
+    agents_.reclaim_request[a] = std::min(cap, agents_.reclaim_request[a] + share);
+    return agents_.reclaim_request[a];
+}
+
+void World::set_decision_cost(int a, double flops) {
+    if (a < 0 || a >= params_.max_agents) throw std::out_of_range("set_decision_cost: bad agent");
+    agents_.decision_cost[a] = std::max(0.0, flops);
+}
+
+// ---------------------------------------------------------------------------
+// think phase: slow thinking (4.2)
+
+void World::think() {
+    if (!genesis_done_) close_genesis();
+    if (thought_this_tick_) throw std::logic_error("think() called twice in one tick");
+    for (int a = 0; a < params_.max_agents; ++a) {
+        agents_.decided[a] = 0;
+        if (!agents_.alive[a] || agents_.dest[a] >= 0) continue;  // migrating: progress pauses
+        const double need = agents_.decision_cost[a] - agents_.progress[a];
+        const double room = std::max(0.0, allocation_flops(a) - agents_.flops_used[a]);
+        if (room >= need) {
+            // Decision completes this tick. The rest of this tick's allocation stays free
+            // for other work (learning, step 9); unused capacity expires at tick end.
+            agents_.flops_used[a] += need;
+            agents_.progress[a] = 0;
+            agents_.decided[a] = 1;
+            ++cur_.decisions;
+        } else {
+            // Not enough this tick: spend the whole allocation on the decision
+            // (real work in progress, not banked capacity).
+            agents_.flops_used[a] += room;
+            agents_.progress[a] += room;
+        }
+    }
+    thought_this_tick_ = true;
+}
+
+void World::resolve_reclaims() {
+    // Simultaneous resolution: requests at a host are scaled down proportionally when
+    // they exceed the salvage there, so slot order never decides who wins.
+    const int n = graph_.n_sites();
+    std::vector<double> requested(n, 0.0);
+    for (int a = 0; a < params_.max_agents; ++a) {
+        if (agents_.alive[a] && agents_.reclaim_request[a] > 0) {
+            requested[agents_.site[a]] += agents_.reclaim_request[a];
+        }
+    }
+    // Snapshot availability BEFORE anyone takes: reading the live pool inside the loop
+    // would let earlier slots shrink later slots' fraction (slot-order bias).
+    const std::vector<double> avail = sites_.salvage;
+    const double cost = params_.compute.reclaim_energy_per_share;
+    for (int a = 0; a < params_.max_agents; ++a) {
+        const double req = agents_.reclaim_request[a];
+        agents_.reclaim_request[a] = 0;
+        if (!agents_.alive[a] || req <= 0) continue;
+        const int s = agents_.site[a];
+        double got = requested[s] > avail[s] ? req * (avail[s] / requested[s]) : req;
+        if (cost > 0) got = std::min(got, agents_.energy[a] / cost);  // pay for what you get
+        got = std::min(got, sites_.salvage[s]);                      // rounding guard
+        if (got <= 0) continue;
+        const double pay = got * cost;
+        sites_.salvage[s] -= got;
+        agents_.share[a] += got;
+        agents_.energy[a] -= pay;
+        cur_.share_reclaimed += got;
+        cur_.reclaim_energy += pay;
+        cur_.drained += pay;  // reclaim work is drained energy and becomes heat here
+        add_heat(s, pay);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +310,13 @@ void World::agents_physics() {
         cur_.flops += flops;
         add_heat(s, paid);
 
+        // Worn hardware loses compute: a fraction of the share becomes salvage here (4.3).
+        const double w = agents_.wear_rev[a] + agents_.wear_irr[a];
+        const double lost = agents_.share[a] * std::min(1.0, params_.compute.wear_share_loss * w);
+        agents_.share[a] -= lost;
+        sites_.salvage[s] += lost;
+        cur_.share_to_salvage += lost;
+
         agents_.wear_irr[a] += bp.irr_wear_rate;
         agents_.wear_rev[a] += reversible_wear_increment(bp, T, frac);
         ++agents_.age[a];
@@ -251,9 +360,13 @@ void World::shed_heat(const Environment& env) {
 }
 
 void World::tick(const Environment& env) {
+    if (!genesis_done_) close_genesis();
+    resolve_reclaims();
     agents_physics();   // uses this tick's temperatures, before shedding
     apply_inflow(env);
     shed_heat(env);
+    std::fill(agents_.decided.begin(), agents_.decided.end(), std::uint8_t{0});
+    thought_this_tick_ = false;
 
     last_ = cur_;
     total_.inflow += cur_.inflow;
@@ -264,8 +377,12 @@ void World::tick(const Environment& env) {
     total_.heat_added += cur_.heat_added;
     total_.heat_shed += cur_.heat_shed;
     total_.flops += cur_.flops;
+    total_.reclaim_energy += cur_.reclaim_energy;
+    total_.share_to_salvage += cur_.share_to_salvage;
+    total_.share_reclaimed += cur_.share_reclaimed;
     total_.deaths += cur_.deaths;
     total_.births += cur_.births;
+    total_.decisions += cur_.decisions;
     cur_ = {};
     ++tick_;
 }
@@ -294,6 +411,12 @@ std::uint64_t World::state_hash() const {
     f.vec(agents_.transit_left);
     f.vec(agents_.flops_used);
     f.vec(agents_.last_drain);
+    f.vec(agents_.decision_cost);
+    f.vec(agents_.progress);
+    f.vec(agents_.decided);
+    f.vec(agents_.reclaim_request);
+    const std::uint8_t flags[2] = {genesis_done_, thought_this_tick_};
+    f.bytes(flags, sizeof flags);
     for (const EnergyLedger* l : {&cur_, &last_, &total_}) f.pod(*l);
     return f.h;
 }

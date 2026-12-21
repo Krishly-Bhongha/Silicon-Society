@@ -163,8 +163,10 @@ def test_death_turns_share_into_salvage_at_host():
     ticks_until_death(w, a)
     assert not w.agent_alive[a]
     assert w.agent_share[a] == 0.0 and w.agent_energy[a] == 0.0
-    assert w.salvage[s] == pytest.approx(0.03)
-    assert w.total_shares() == pytest.approx(0.03)
+    # genesis spread the unissued 0.97 evenly over all hosts; death added 0.03 here
+    # (minus the tiny part already lost to wear, which also went to this host)
+    assert w.salvage[s] == pytest.approx(0.03 + 0.97 / w.graph.n_sites, rel=1e-9)
+    assert w.total_shares() == pytest.approx(1.0, rel=1e-12)
     assert w.total_ledger.deaths == 1
 
 

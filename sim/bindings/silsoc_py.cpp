@@ -100,7 +100,10 @@ NB_MODULE(_core, m) {
     nb::class_<ComputeParams>(m, "ComputeParams")
         .def(nb::init<>())
         .def_rw("budget_flops", &ComputeParams::budget_flops)
-        .def_rw("energy_per_flop", &ComputeParams::energy_per_flop);
+        .def_rw("energy_per_flop", &ComputeParams::energy_per_flop)
+        .def_rw("wear_share_loss", &ComputeParams::wear_share_loss)
+        .def_rw("reclaim_rate", &ComputeParams::reclaim_rate)
+        .def_rw("reclaim_energy_per_share", &ComputeParams::reclaim_energy_per_share);
 
     nb::class_<Drain>(m, "Drain")
         .def_ro("idle", &Drain::idle)
@@ -143,8 +146,12 @@ NB_MODULE(_core, m) {
         .def_ro("endowed", &EnergyLedger::endowed)
         .def_ro("drained", &EnergyLedger::drained)
         .def_ro("flops", &EnergyLedger::flops)
+        .def_ro("reclaim_energy", &EnergyLedger::reclaim_energy)
+        .def_ro("share_to_salvage", &EnergyLedger::share_to_salvage)
+        .def_ro("share_reclaimed", &EnergyLedger::share_reclaimed)
         .def_ro("deaths", &EnergyLedger::deaths)
-        .def_ro("births", &EnergyLedger::births);
+        .def_ro("births", &EnergyLedger::births)
+        .def_ro("decisions", &EnergyLedger::decisions);
 
     constexpr auto ri = nb::rv_policy::reference_internal;
     nb::class_<World> world(m, "World");
@@ -153,6 +160,10 @@ NB_MODULE(_core, m) {
         .def("agent_harvest", &World::agent_harvest, nb::arg("agent"), nb::arg("amount"))
         .def("start_move", &World::start_move, nb::arg("agent"), nb::arg("to_site"))
         .def("use_compute", &World::use_compute, nb::arg("agent"), nb::arg("flops"))
+        .def("request_reclaim", &World::request_reclaim, nb::arg("agent"), nb::arg("share"))
+        .def("set_decision_cost", &World::set_decision_cost, nb::arg("agent"), nb::arg("flops"))
+        .def("think", &World::think)
+        .def_prop_ro("genesis_done", &World::genesis_done)
         .def("harvest", &World::harvest, nb::arg("site"), nb::arg("amount"))
         .def("add_heat", &World::add_heat, nb::arg("site"), nb::arg("heat"))
         .def("tick", &World::tick, nb::arg("env") = Environment{})
@@ -192,6 +203,10 @@ NB_MODULE(_core, m) {
     AGENT_VIEW(transit_left);
     AGENT_VIEW(flops_used);
     AGENT_VIEW(last_drain);
+    AGENT_VIEW(decision_cost);
+    AGENT_VIEW(progress);
+    AGENT_VIEW(decided);
+    AGENT_VIEW(reclaim_request);
 #undef SITE_VIEW
 #undef AGENT_VIEW
 }

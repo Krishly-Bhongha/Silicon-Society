@@ -42,6 +42,14 @@ Update this file whenever a decision changes. Last updated: 2026-12-21.
   - Reversible wear base rate = irreversible rate (1/20000 per tick); computing hot adds up to one more rate at t_hot.
 - **Physics choices (step 4):** all drained energy becomes heat at the agent's host (the origin host while migrating); migrating agents cannot harvest or compute; dead agents' shares become salvage at their host.
 - **Null baseline observed (step 4):** 50 random-acting agents decline to 3 by tick 3000 (power on only 12/128 hosts).
+- **Compute shares (step 5):**
+  - Genesis: agents may be spawned only before the first tick; then the supply closes and any unissued share becomes salvage spread evenly over all hosts. owned + salvage == 1 thereafter (tested every tick).
+  - Wear -> salvage: an agent loses share * 1e-4 * w per tick to salvage at its host (half-life ~7,000 ticks at w = 1).
+  - Reclaiming: at most 1e-4 share per agent per tick, 2,000 energy per unit share (0.02 share = 40 energy); the energy becomes heat. Competing requests at a host are resolved simultaneously and proportionally; an agent gets only what it can pay for.
+  - Slow thinking mechanism: each agent has a decision cost F (from its brain); think() spends its allocation on the pending decision; it acts every ceil(F / allocation) ticks; progress pauses while migrating. No fractional carry-over: allocation left in the tick a decision completes is free for other work (learning), then expires.
+  - **While still thinking, an agent does nothing** (no repeat-last-action default). Chosen as the default 2026-12-21; Krish did not object.
+  - Tick protocol: think() -> brains + actions + learning compute -> tick() physics.
+- **Known issue (fix in step 7):** agent_harvest applies immediately in slot order, so at a contested host lower slots harvest first. Must become simultaneous proportional resolution like reclaims before any learning run.
 
 ## Open (ask Krish, one at a time)
 1. Can agents rent unused compute share to others?
