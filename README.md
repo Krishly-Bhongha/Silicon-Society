@@ -31,6 +31,8 @@ Always activate the venv first: editing a `.cpp` file triggers an automatic rebu
 python -m pytest -q                  # all tests
 python scripts/check_cuda.py         # GPU sanity check
 python scripts/sensor_probe.py 30    # live laptop sensors -> world inflow (try unplugging)
+python scripts/benchmark_loop.py     # full loop with brains: ticks/s, agent-steps/s, phase split
+python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per decision
 ```
 
 ## Layout so far
@@ -42,6 +44,7 @@ python scripts/sensor_probe.py 30    # live laptop sensors -> world inflow (try 
 | `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
 | `silsoc/analysis/baselines.py` | Null-model policies (random, scripted forager), comparison only |
+| `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
 | `scripts/` | GPU check, sensor probe |
 

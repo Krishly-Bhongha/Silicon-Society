@@ -45,8 +45,8 @@ def act(w, a, verb, target=0, qty=3, item=0):
 
 def test_buffer_shapes_and_layout_constants():
     w = make_world()
-    assert np.asarray(w.obs).shape == (1024, L.kEntities, L.kFeatures) == (1024, 16, 32)
-    assert np.asarray(w.obs_mask).shape == (1024, 16)
+    assert np.asarray(w.obs).shape == (500, L.kEntities, L.kFeatures) == (500, 16, 32)
+    assert np.asarray(w.obs_mask).shape == (500, 16)
     assert L.kNbr0 + L.kMaxNbr == L.kAgent0 and L.kAgent0 + L.kMaxAgents == L.kEntities
     assert np.asarray(w.act_verb).dtype == np.int32 and np.asarray(w.act_verb).flags.writeable
     assert not np.asarray(w.obs).flags.writeable

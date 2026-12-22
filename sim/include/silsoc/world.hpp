@@ -50,10 +50,11 @@ struct WorldParams {
     double shed_rate = 0.05;             // fraction of heat shed per tick at shed_scale 1
     double ambient = 25.0;               // ambient temperature (degrees)
     // Fixed slot capacity (buffers never reallocate, so zero-copy views stay valid).
-    // One world per run with a population that grows through reproduction: carrying
-    // capacity is ~50 at default inflow, so 1024 leaves ~20x headroom. Raise it together
-    // with inflow_total and budget_flops for bigger societies.
-    int max_agents = 1024;
+    // This IS the population cap (Krish, 2026-12-22): when every slot is taken, a birth
+    // fails (spawn returns -1); nobody is killed to make room. Energy, not the cap,
+    // should normally limit population (carrying capacity ~50-150 at default inflow).
+    // A separate 5 GB brain-memory budget (silsoc.brains.flops) also gates births.
+    int max_agents = 500;
     BodyParams body;
     ComputeParams compute;
 };
