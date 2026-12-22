@@ -32,6 +32,7 @@ python -m pytest -q                  # all tests
 python scripts/check_cuda.py         # GPU sanity check
 python scripts/sensor_probe.py 30    # live laptop sensors -> world inflow (try unplugging)
 python scripts/benchmark_loop.py     # full loop with brains: ticks/s, agent-steps/s, phase split
+python scripts/benchmark_loop.py --learn --agents 50 500   # with PPO learning, GPU memory logged
 python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per decision
 ```
 
@@ -45,6 +46,8 @@ python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per 
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
 | `silsoc/analysis/baselines.py` | Null-model policies (random, scripted forager), comparison only |
 | `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
+| `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate |
+| `silsoc/learning/` | Per-agent recurrent PPO, rollouts per decision, budget gate paying updates from shares, `Learner` loop |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
 | `scripts/` | GPU check, sensor probe |
 

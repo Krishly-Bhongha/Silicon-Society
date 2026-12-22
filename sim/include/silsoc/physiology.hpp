@@ -33,10 +33,14 @@ struct BodyParams {
 };
 
 struct ComputeParams {
-    double budget_flops = 5.0e7;   // B: world FLOPs per tick (50 agents x ~1 MFLOP decision)
-    // Energy units per FLOP. With B = 5e7, an average agent's E_full = 0.02*5e7*2.8e-6 = 2.8.
-    // Step 6 replaces this with a value calibrated from the real GPU (joules/FLOP).
-    double energy_per_flop = 2.8e-6;
+    // B: world FLOPs per tick. Calibrated in step 9 so that an average agent (share
+    // 1/50) with the default brain (GRU-128, depth 0) can just afford to decide every
+    // tick AND pay one PPO update per 128-decision chunk with its whole allocation
+    // (0.39 + 573/128 = 4.87 MFLOPs/tick). Bigger brains learn less often.
+    double budget_flops = 2.5e8;
+    // Energy units per FLOP, scaled with B so an average agent's E_full stays
+    // 0.02 * 2.5e8 * 5.6e-7 = 2.8 (the step-4 energy calibration is unchanged).
+    double energy_per_flop = 5.6e-7;
 
     // Compute cycle (4.3). Values proposed, not confirmed.
     // Wear converts owned share into salvage at the agent's host: per tick an agent

@@ -90,6 +90,37 @@ def param_count(spec: BrainSpec) -> int:
     return enc + attn + gru + heads + target
 
 
+def train_matmul_flops(spec: BrainSpec, steps: int, piece: int | None = None) -> int:
+    """Matmul FLOPs of one forward + backward pass over a chunk of `steps` decisions,
+    trained as pieces of `piece` steps (None: one piece), each starting from a stored
+    hidden state that needs no gradient.
+    Each matmul's backward costs two matmuls (gradient for each input), except:
+    - the first encoder layer's input is the observation: only the weight gradient;
+    - at each piece's first step, its stored h is a constant: no gradient for it
+      through the attention query and the GRU hidden projection.
+    Checked exactly against PyTorch's FlopCounterMode in the tests."""
+    E, F = L.kEntities, L.kFeatures
+    d, H = spec.embed, spec.hidden
+    piece = steps if piece is None else piece
+    if steps % piece:
+        raise ValueError("steps must be a multiple of piece")
+    fwd = sum(matmul_flops(spec).values())
+    per_step = 3 * fwd - 2 * E * F * d
+    return steps * per_step - (steps // piece) * (2 * H * d + 2 * H * 3 * H)
+
+
+ADAM_FLOPS_PER_PARAM = 12   # m, v moving averages, bias correction, sqrt, divide, step
+
+
+def update_flops(spec: BrainSpec, steps: int, epochs: int, piece: int | None = None) -> int:
+    """FLOPs one PPO update costs: what the agent pays from its share (4.1: every
+    learning update is paid). Matmuls exact; elementwise work charged at 3x the
+    forward elementwise count (forward + ~2x backward), an approximation that is
+    under 2% of the total."""
+    per_epoch = train_matmul_flops(spec, steps, piece) + 3 * steps * elementwise_flops(spec)
+    return epochs * (per_epoch + ADAM_FLOPS_PER_PARAM * param_count(spec))
+
+
 def memory_bytes(spec: BrainSpec) -> int:
     """Counted memory one agent's brain occupies while learning."""
     return BYTES_PER_PARAM * param_count(spec)

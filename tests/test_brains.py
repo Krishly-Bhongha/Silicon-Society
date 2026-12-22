@@ -183,6 +183,8 @@ PLUGGED = SensorReading(ac_online=1, battery_pct=100.0, battery_saver=0, power_m
 def make_env(seed=0, device="cpu", specs=(BrainSpec(64, 0), BrainSpec(128, 1), BrainSpec(512, 0))):
     p = _core.WorldParams()
     p.graph.seed = seed
+    p.compute.budget_flops = 5e7   # pinned (see test_compute.make_world): GRU-512 thinks slowly
+    p.compute.energy_per_flop = 2.8e-6
     env = SiliconEnv(p, EnvironmentFeed.scripted(lambda t: PLUGGED, InflowMapping()))
     pool = BrainPool(env.world, device=device, seed=seed)
     rng = np.random.default_rng(seed)

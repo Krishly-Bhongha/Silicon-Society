@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from silsoc.brains.batched import BrainBucket, init_params, sample_actions_np
+from silsoc.brains.batched import PACKED_WIDTH, BrainBucket, init_params, sample_actions_np
 from silsoc.brains.flops import MEMORY_BUDGET_BYTES, BrainSpec, decision_flops, memory_bytes
 
 
@@ -42,21 +42,32 @@ class BrainPool:
         self.memory_used = 0   # counted bytes of all living brains
         self.buckets: dict[BrainSpec, BrainBucket] = {}
         self.spec_of: dict[int, BrainSpec] = {}   # agent slot -> spec
+        self.genome_of: dict = {}                 # agent slot -> Genome (heritable part)
         # Action sampling happens on the CPU (NumPy) from the brains' logits: same
         # random stream whatever device runs the brains.
         self.rng = np.random.default_rng(_mix(self.seed, 1))
         m = world.params.max_agents
+        from silsoc.genome import N_SIGNALS
+        self.reward_w = np.zeros((m, N_SIGNALS))   # each slot's reward genome (step 9)
         # Per-agent record of the last decision (rollout storage for PPO, step 9).
         self.last_logp = np.zeros(m, np.float32)
         self.last_value = np.zeros(m, np.float32)
         self.last_entropy = np.zeros(m, np.float32)
+        # Each agent's hidden state after its latest decision (zero-padded to 512). It is
+        # also the state its NEXT decision starts from (h only changes at decisions).
+        self.last_h = np.zeros((m, 512), np.float32)
 
     # ---- membership ----
     def fits(self, spec: BrainSpec) -> bool:
         """Would one more brain of this spec fit the memory budget? (birth check)"""
         return self.memory_used + memory_bytes(spec) <= self.memory_budget
 
-    def add_agent(self, agent: int, spec: BrainSpec, params: dict | None = None) -> None:
+    def add_agent(self, agent: int, spec, params: dict | None = None) -> None:
+        """Give an agent its brain. `spec` is a Genome, or a BrainSpec (generation-0
+        genome with that brain)."""
+        from silsoc.genome import Genome
+        genome = spec if isinstance(spec, Genome) else Genome(spec=spec)
+        spec = genome.spec
         if agent in self.spec_of:
             raise ValueError(f"agent {agent} already has a brain")
         if not self.fits(spec):
@@ -68,13 +79,18 @@ class BrainPool:
         b = self.buckets.get(spec)
         if b is None:
             b = self.buckets[spec] = BrainBucket(spec, self.device)
-        b.add(agent, params)
+        b.add(agent, params, learning_rate=genome.learning_rate)
         self.spec_of[agent] = spec
+        self.genome_of[agent] = genome
+        self.reward_w[agent] = genome.reward_w
         self.memory_used += memory_bytes(spec)
         self.world.set_decision_cost(agent, float(decision_flops(spec)))
 
     def remove_agent(self, agent: int) -> None:
         spec = self.spec_of.pop(agent)
+        self.genome_of.pop(agent)
+        self.reward_w[agent] = 0.0
+        self.last_h[agent] = 0.0
         self.memory_used -= memory_bytes(spec)
         b = self.buckets[spec]
         b.remove(b.agents.index(agent))
@@ -88,6 +104,25 @@ class BrainPool:
     def hidden(self, agent: int) -> torch.Tensor:
         b = self.buckets[self.spec_of[agent]]
         return b.h[b.agents.index(agent)]
+
+    def gather_hidden(self, agents: np.ndarray, width: int = 512) -> np.ndarray:
+        """Current hidden states of `agents` as a CPU array [k, width], zero-padded."""
+        out = np.zeros((len(agents), width), np.float32)
+        by_spec: dict[BrainSpec, list[int]] = {}
+        for i, a in enumerate(agents):
+            by_spec.setdefault(self.spec_of[int(a)], []).append(i)
+        for spec, pos in by_spec.items():
+            b = self.buckets[spec]
+            rows = b.rows_of(agents[pos])
+            out[pos, :spec.hidden] = b.h[rows].cpu().numpy()
+        return out
+
+    def by_bucket(self, agents) -> dict[BrainSpec, list[int]]:
+        """Group agent slots by brain spec, in a fixed (sorted) order for determinism."""
+        groups: dict[BrainSpec, list[int]] = {}
+        for a in sorted(int(x) for x in agents):
+            groups.setdefault(self.spec_of[a], []).append(a)
+        return dict(sorted(groups.items(), key=lambda kv: (kv[0].hidden, kv[0].depth)))
 
     # ---- policy interface ----
     @torch.no_grad()
@@ -118,9 +153,15 @@ class BrainPool:
         # 3) sample all deciders' actions on the CPU in ONE call (every bucket's packed
         #    output has the same width), then write the action buffers
         who = np.concatenate([agents[dec] for agents, dec, _, _ in jobs])
-        packed = np.concatenate([out.numpy()[dec] for _, dec, _, out in jobs])
+        rows = [out.numpy()[dec] for _, dec, _, out in jobs]
+        packed = np.concatenate([r[:, :PACKED_WIDTH] for r in rows])
         masks = np.concatenate([mask[dec] for _, dec, mask, _ in jobs])
         acts, logp, ent, value = sample_actions_np(packed, masks, self.rng)
+        start = 0
+        for r in rows:  # hidden states after this decision
+            k, H = r.shape[0], r.shape[1] - PACKED_WIDTH
+            self.last_h[who[start:start + k], :H] = r[:, PACKED_WIDTH:]
+            start += k
         env.verb[who] = acts["verb"]
         env.target[who] = acts["target"]
         env.item[who] = acts["item"]

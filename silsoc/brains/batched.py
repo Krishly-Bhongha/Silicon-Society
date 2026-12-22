@@ -53,42 +53,101 @@ def init_params(spec: BrainSpec, seed: int) -> dict[str, torch.Tensor]:
     return out
 
 
+def _encode(P: dict[str, torch.Tensor], obs: torch.Tensor) -> torch.Tensor:
+    """Per-entity MLP. obs [n, rows, F] -> embeddings [n, rows, d]."""
+    e1 = torch.relu(torch.bmm(obs, P["enc_w1"]) + P["enc_b1"][:, None, :])
+    return torch.bmm(e1, P["enc_w2"]) + P["enc_b2"][:, None, :]
+
+
+def _think(spec: BrainSpec, P: dict[str, torch.Tensor], emb: torch.Tensor, emb_t: torch.Tensor,
+           neg: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """(1 + depth) rounds of attention pooling queried by h, then a GRU step.
+
+    h is [n, R, H]: R independent rows per agent that all use agent n's weights (R = 1
+    for a decision; R = number of pieces in stored-state training). Weight matmuls are
+    [R, k] x [k, m] per agent, so each agent's weights are read once per step whatever
+    R is. emb [n*R, E, d], emb_t [n*R, d, E], neg [n*R, 1, E] are per row."""
+    H = spec.hidden
+    n, R = h.shape[:2]
+    scale = 1.0 / math.sqrt(spec.embed)
+    for _ in range(1 + spec.depth):
+        q = torch.bmm(h, P["att_q"]).reshape(n * R, 1, -1)              # [n*R, 1, d]
+        s = (torch.bmm(q, emb_t) * scale).masked_fill(neg, float("-inf"))
+        a = torch.softmax(s, dim=-1)                                     # self row always unmasked
+        ctx = torch.bmm(a, emb).reshape(n, R, -1)                        # [n, R, d]
+        gi = torch.bmm(ctx, P["gru_wi"]) + P["gru_bi"][:, None, :]       # [n, R, 3H]
+        gh = torch.bmm(h, P["gru_wh"]) + P["gru_bh"][:, None, :]
+        r = torch.sigmoid(gi[..., :H] + gh[..., :H])
+        z = torch.sigmoid(gi[..., H:2 * H] + gh[..., H:2 * H])
+        cand = torch.tanh(gi[..., 2 * H:] + r * gh[..., 2 * H:])
+        h = (1 - z) * cand + z * h
+    return h
+
+
+def _split_heads(out: torch.Tensor, tgt: torch.Tensor) -> dict[str, torch.Tensor]:
+    return {
+        "verb": out[..., :N_VERBS],
+        "item": out[..., N_VERBS:N_VERBS + N_ITEMS],
+        "qty": out[..., N_VERBS + N_ITEMS:N_VERBS + N_ITEMS + N_QTY],
+        "value": out[..., -1],
+        "target": tgt,
+    }
+
+
 def forward(spec: BrainSpec, P: dict[str, torch.Tensor], obs: torch.Tensor, mask: torch.Tensor,
             h: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-    """Batched forward over n agents.
+    """Batched forward over n agents, one decision each (inference).
     obs [n, E, F] float, mask [n, E] bool, h [n, H]; P[name] has a leading n axis.
     Returns (outputs, new h). Masked rows cannot influence anything: they are excluded
     from attention and from the target pointer."""
-    H, d = spec.hidden, spec.embed
-    scale = 1.0 / math.sqrt(d)
-    e1 = torch.relu(torch.bmm(obs, P["enc_w1"]) + P["enc_b1"][:, None, :])
-    emb = torch.bmm(e1, P["enc_w2"]) + P["enc_b2"][:, None, :]          # [n, E, d]
+    scale = 1.0 / math.sqrt(spec.embed)
+    emb = _encode(P, obs)                                                # [n, E, d]
     emb_t = emb.transpose(1, 2)                                          # [n, d, E]
-    neg = ~mask[:, None, :]                                              # [n, 1, E]
-
-    for _ in range(1 + spec.depth):
-        q = torch.bmm(h[:, None, :], P["att_q"])                         # [n, 1, d]
-        s = (torch.bmm(q, emb_t) * scale).masked_fill(neg, float("-inf"))
-        a = torch.softmax(s, dim=-1)                                     # self row always unmasked
-        ctx = torch.bmm(a, emb)                                          # [n, 1, d]
-        gi = torch.bmm(ctx, P["gru_wi"])[:, 0] + P["gru_bi"]             # [n, 3H]
-        gh = torch.bmm(h[:, None, :], P["gru_wh"])[:, 0] + P["gru_bh"]
-        r = torch.sigmoid(gi[:, :H] + gh[:, :H])
-        z = torch.sigmoid(gi[:, H:2 * H] + gh[:, H:2 * H])
-        cand = torch.tanh(gi[:, 2 * H:] + r * gh[:, 2 * H:])
-        h = (1 - z) * cand + z * h
-
+    h = _think(spec, P, emb, emb_t, ~mask[:, None, :], h[:, None, :])[:, 0]
     out = torch.bmm(h[:, None, :], P["head_w"])[:, 0] + P["head_b"]
     tq = torch.bmm(h[:, None, :], P["tgt_q"])                            # [n, 1, d]
     tgt = (torch.bmm(tq, emb_t)[:, 0] * scale).masked_fill(~mask, float("-inf"))
-    o = {
-        "verb": out[:, :N_VERBS],
-        "item": out[:, N_VERBS:N_VERBS + N_ITEMS],
-        "qty": out[:, N_VERBS + N_ITEMS:N_VERBS + N_ITEMS + N_QTY],
-        "value": out[:, -1],
-        "target": tgt,                                                   # [n, E]
-    }
-    return o, h
+    return _split_heads(out, tgt), h
+
+
+def forward_sequence(spec: BrainSpec, P: dict[str, torch.Tensor], obs: torch.Tensor,
+                     mask: torch.Tensor, h0: torch.Tensor, done: torch.Tensor | None = None
+                     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    """The same brain over a chunk of T decisions per agent (training, recurrent PPO).
+    obs [n, T, E, F], mask [n, T, E] bool, done [n, T] (1 = the hidden state resets
+    after that step). h0 is either [n, H] (one sequential pass) or [n, R, H]: the chunk
+    is R consecutive pieces of T/R steps, piece r starting from stored state h0[:, r]
+    (stored-state training). Outputs have shape [n, T, ...]; returns the final states.
+
+    Identical maths to calling forward() step by step (tested). The encoder and heads,
+    which do not depend on the recurrence, run once over all T steps; only attention +
+    GRU loop over time, T/R steps with the R pieces as rows sharing each agent's
+    weights (one weight read per step, not R)."""
+    n, T, E, F = obs.shape
+    d = spec.embed
+    scale = 1.0 / math.sqrt(d)
+    single = h0.dim() == 2
+    h = h0[:, None, :] if single else h0                                 # [n, R, H]
+    R = h.shape[1]
+    pc = T // R
+    emb_all = _encode(P, obs.reshape(n, T * E, F)).reshape(n, R, pc, E, d)
+    mask_p = mask.reshape(n, R, pc, E)
+    done_p = None if done is None else done.reshape(n, R, pc)
+    hs = []
+    for t in range(pc):
+        if done_p is not None and t > 0:
+            h = h * (1.0 - done_p[:, :, t - 1, None])
+        emb = emb_all[:, :, t].reshape(n * R, E, d)
+        neg = ~mask_p[:, :, t].reshape(n * R, 1, E)
+        h = _think(spec, P, emb, emb.transpose(1, 2), neg, h)
+        hs.append(h)
+    h_all = torch.stack(hs, dim=2).reshape(n, T, -1)                     # [n, T, H] in time order
+    h = h[:, 0] if single else h
+    out = torch.bmm(h_all, P["head_w"]) + P["head_b"][:, None, :]        # [n, T, K]
+    tq = torch.bmm(h_all, P["tgt_q"]).reshape(n * T, 1, d)
+    keys = emb_all.reshape(n * T, E, d).transpose(1, 2)
+    tgt = (torch.bmm(tq, keys).reshape(n, T, E) * scale).masked_fill(~mask, float("-inf"))
+    return _split_heads(out, tgt), h
 
 
 # ---- action sampling (factored heads with verb-conditional masks) --------------------
@@ -131,7 +190,13 @@ def action_logp(o: dict[str, torch.Tensor], mask: torch.Tensor, acts: dict[str, 
     for v in _USES_QTY:
         uses_qty |= verb == v
     zero = torch.zeros_like(lp_verb[:, 0])
-    pick = lambda lp, a: lp.gather(1, a[:, None])[:, 0]  # noqa: E731
+
+    def pick(lp, a):
+        # One-hot select instead of gather: gather's backward is a scatter-add, which is
+        # not deterministic on CUDA. Unused (-inf) entries are zeroed before summing.
+        onehot = torch.nn.functional.one_hot(a.long(), lp.shape[1]).bool()
+        return torch.where(onehot, lp, torch.zeros_like(lp)).sum(1)
+
     logp = (pick(lp_verb, verb)
             + torch.where(allowed.any(dim=1), pick(lp_tgt, acts["target"]), zero)
             + torch.where(is_give, pick(lp_item, acts["item"]), zero)
@@ -218,30 +283,57 @@ class BrainBucket:
         self.device = device
         self.n = 0
         self.agents: list[int] = []          # row -> world agent slot
-        self.P = {k: torch.zeros((capacity, *s), device=device) for k, s in _param_shapes(spec).items()}
+        shapes = _param_shapes(spec)
+        self.P = {k: torch.zeros((capacity, *s), device=device) for k, s in shapes.items()}
+        # Each agent's own Adam optimizer state (step 9): first and second moments per
+        # parameter, a step count and a (heritable) learning rate per row. Adam is
+        # elementwise, so stacked rows are exactly independent optimizers.
+        self.adam_m = {k: torch.zeros((capacity, *s), device=device) for k, s in shapes.items()}
+        self.adam_v = {k: torch.zeros((capacity, *s), device=device) for k, s in shapes.items()}
+        self.adam_t = torch.zeros(capacity, device=device)
+        self.lr = torch.zeros(capacity, device=device)
         self.h = torch.zeros((capacity, spec.hidden), device=device)
 
     @property
     def capacity(self) -> int:
         return self.h.shape[0]
 
+    def _row_tensors(self) -> list[tuple[dict | None, str]]:
+        """Every per-row tensor, as (container, key) so growth can replace it."""
+        out = [(self.P, k) for k in self.P]
+        out += [(self.adam_m, k) for k in self.adam_m] + [(self.adam_v, k) for k in self.adam_v]
+        return out + [(None, "adam_t"), (None, "lr"), (None, "h")]
+
+    def _get(self, c, k):
+        return getattr(self, k) if c is None else c[k]
+
+    def _set(self, c, k, v):
+        if c is None:
+            setattr(self, k, v)
+        else:
+            c[k] = v
+
     def _grow(self) -> None:
         self._graph = None  # new tensors: the recorded graph points at the old ones
         cap = self.capacity * 2
-        for k, t in self.P.items():
+        for c, k in self._row_tensors():
+            t = self._get(c, k)
             nt = torch.zeros((cap, *t.shape[1:]), device=self.device)
             nt[: self.n] = t[: self.n]
-            self.P[k] = nt
-        nh = torch.zeros((cap, self.spec.hidden), device=self.device)
-        nh[: self.n] = self.h[: self.n]
-        self.h = nh
+            self._set(c, k, nt)
 
-    def add(self, agent: int, params: dict[str, torch.Tensor], h: torch.Tensor | None = None) -> int:
+    def add(self, agent: int, params: dict[str, torch.Tensor], h: torch.Tensor | None = None,
+            learning_rate: float = 0.0) -> int:
+        """New member with fresh optimizer state (children too: 4.8)."""
         if self.n == self.capacity:
             self._grow()
         row = self.n
         for k, t in params.items():
             self.P[k][row] = t.to(self.device)
+            self.adam_m[k][row] = 0
+            self.adam_v[k][row] = 0
+        self.adam_t[row] = 0
+        self.lr[row] = learning_rate
         self.h[row] = 0 if h is None else h.to(self.device)
         self.agents.append(agent)
         self.n += 1
@@ -249,16 +341,19 @@ class BrainBucket:
 
     def remove(self, row: int) -> None:
         last = self.n - 1
+        tensors = [self._get(c, k) for c, k in self._row_tensors()]
         if row != last:
-            for t in self.P.values():
+            for t in tensors:
                 t[row] = t[last]
-            self.h[row] = self.h[last]
             self.agents[row] = self.agents[last]
-        for t in self.P.values():
+        for t in tensors:
             t[last] = 0
-        self.h[last] = 0
         self.agents.pop()
         self.n -= 1
+
+    def rows_of(self, agents) -> list[int]:
+        where = {a: i for i, a in enumerate(self.agents)}
+        return [where[int(a)] for a in agents]
 
     def params(self) -> dict[str, torch.Tensor]:
         return {k: t[: self.n] for k, t in self.P.items()}
@@ -291,9 +386,12 @@ class BrainBucket:
         self._graph = None
         self._out = None
         if cuda:
-            self._out_host = torch.empty((cap, PACKED_WIDTH), pin_memory=True)
+            self._out_host = torch.empty((cap, PACKED_WIDTH + self.spec.hidden), pin_memory=True)
 
     def _body(self) -> torch.Tensor:
+        """Packed row = [action logits + value | hidden state after this tick]. The
+        hidden state rides along so the learner can store it (stored-state training)
+        without a separate device->host read."""
         cap, EF, E = self.capacity, self._EF, L.kEntities
         st = self._stage
         obs = st[:, :EF].view(cap, E, L.kFeatures)
@@ -301,7 +399,7 @@ class BrainBucket:
         dec = st[:, -1] > 0.5
         o, h_new = forward(self.spec, self.P, obs, mask, self.h)
         self.h.copy_(torch.where(dec[:, None], h_new, self.h))  # only deciders update
-        return pack_outputs(o)
+        return torch.cat([pack_outputs(o), self.h], dim=1)
 
     def _capture(self) -> None:
         # Warm-up runs EXECUTE the body, including the hidden-state update. They must see
@@ -321,7 +419,8 @@ class BrainBucket:
 
     @torch.no_grad()
     def launch(self, obs_rows: np.ndarray, mask_rows: np.ndarray, dec_rows: np.ndarray) -> torch.Tensor:
-        """Run all members' brains; returns packed outputs [n, PACKED_WIDTH] on the CPU.
+        """Run all members' brains; returns packed outputs [n, PACKED_WIDTH + H] on the CPU
+        (columns PACKED_WIDTH: are the hidden state after this tick).
         On CUDA the copy back is asynchronous: synchronize before reading."""
         self._ensure_stage()
         n, EF, E = self.n, self._EF, L.kEntities

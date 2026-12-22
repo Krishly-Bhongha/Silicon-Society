@@ -204,6 +204,21 @@ NB_MODULE(_core, m) {
         .def("agent_harvest", &World::agent_harvest, nb::arg("agent"), nb::arg("amount"))
         .def("start_move", &World::start_move, nb::arg("agent"), nb::arg("to_site"))
         .def("use_compute", &World::use_compute, nb::arg("agent"), nb::arg("flops"))
+        // Batched use_compute (learning payments, step 9): granted[i] = use_compute(agents[i],
+        // flops[i]), in array order. No Python loop over agents.
+        .def("use_compute_many",
+             [](World& w, nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig> agents,
+                nb::ndarray<const double, nb::ndim<1>, nb::c_contig> flops,
+                nb::ndarray<double, nb::ndim<1>, nb::c_contig> granted) {
+                 const std::size_t n = agents.shape(0);
+                 if (flops.shape(0) != n || granted.shape(0) != n) {
+                     throw std::invalid_argument("use_compute_many: length mismatch");
+                 }
+                 for (std::size_t i = 0; i < n; ++i) {
+                     granted.data()[i] = w.use_compute(agents.data()[i], flops.data()[i]);
+                 }
+             },
+             nb::arg("agents").noconvert(), nb::arg("flops").noconvert(), nb::arg("granted").noconvert())
         .def("request_reclaim", &World::request_reclaim, nb::arg("agent"), nb::arg("share"))
         .def("set_decision_cost", &World::set_decision_cost, nb::arg("agent"), nb::arg("flops"))
         .def("think", &World::think)

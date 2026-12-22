@@ -16,6 +16,11 @@ PLUGGED = SensorReading(ac_online=1, battery_pct=100.0, battery_saver=0, power_m
 def make_world(seed=0, **kw):
     p = _core.WorldParams()
     p.graph.seed = seed
+    # Mechanism tests pin the original compute calibration (B = 5e7, so a 1/50 share
+    # is 1e6 FLOPs/tick) to keep their FLOP arithmetic readable; the default
+    # calibration itself is tested in test_learning.py.
+    p.compute.budget_flops = 5e7
+    p.compute.energy_per_flop = 2.8e-6
     for k, v in kw.items():
         setattr(p, k, v)
     return _core.World(p)
