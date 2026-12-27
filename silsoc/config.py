@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from silsoc import _core
+from silsoc.evolution.inherit import P_MODE
 from silsoc.genome import GEN0_LEARNING_RATE, GEN0_MUTATION_SCALE
 from silsoc.learning import PPOConfig
 
@@ -17,14 +18,18 @@ DEFAULTS = {
     "seed": 0,
     "ticks": 100_000,
     "device": "auto",                    # auto | cpu | cuda
+    # GPU memory for recorded learning graphs. Affects speed only, never results. Worlds sharing
+    # one card must share it: past 8 GB in total Windows spills into system RAM (~15x slower).
+    "graph_memory_gb": 2.0,
     "world": {},                         # any WorldParams field, nested (compute: {budget_flops: ...})
     "founders": {
         "count": 50, "energy": 600.0,
         "share": 1 / 60,                 # each; the rest of the supply starts as salvage
-        "brains": [[64, 0]],             # [hidden, depth], dealt out in turn
+        "brains": [[64, 0]],             # [hidden, depth]: equal numbers of each, shuffled
         "pairing_fraction": 0.5,
         "learning_rate": GEN0_LEARNING_RATE, "mutation_scale": GEN0_MUTATION_SCALE,
     },
+    "evolution": {"mode_mutation": P_MODE},   # chance per birth to flip budding/pairing
     "learning": {"enabled": True, **dataclasses.asdict(PPOConfig())},
     "sensors": {
         "source": "live",                # live | fixed | replay

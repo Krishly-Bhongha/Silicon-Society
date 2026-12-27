@@ -1,0 +1,11 @@
+# Stage 1 experiment. The plan, and the rules for the verdict: docs/stage1_plan.md.
+base: stage1.yaml
+seeds: [0, 1, 2, 3, 4, 5, 6, 7]
+conditions:                   # the first one is expected to evolve the larger brains
+  efficient:                  # hardware 8 times more efficient than the default
+    world:
+      compute: {energy_per_flop: 7.0e-8, budget_flops: 2.0e+9}
+  normal: {}
+assay:
+  ticks: 6000
+  networks: [1000, 1001]      # never used for runs

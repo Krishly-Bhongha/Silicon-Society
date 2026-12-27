@@ -13,6 +13,7 @@ Run directory:
   metrics/ births/ deaths/ interactions/ agents/ perf/    see silsoc.logging.parquet_logger
   weights/          brains of a sample of living agents, with their genomes
   checkpoints/      the latest `keep_checkpoints` full states
+  result.json       written when the run is over: why (done | extinct), tick, world hash
 """
 
 from __future__ import annotations
@@ -49,16 +50,25 @@ def _git(*args: str) -> str:
         return ""
 
 
-def _provenance(run_dir: Path, device: str) -> dict:
-    """Which code and libraries run now. Uncommitted changes are kept as a patch file."""
+FROZEN = Path(__file__).with_name("_frozen.json")   # written into frozen copies of the code
+
+
+def code_version(out_dir: Path) -> dict:
+    """Which code this is. Uncommitted changes are kept as a patch file in out_dir."""
+    if FROZEN.exists():
+        return json.loads(FROZEN.read_text("utf-8"))
     diff, patch = _git("diff", "HEAD"), None
     if diff.strip():
         patch = f"code-{hashlib.sha256(diff.encode()).hexdigest()[:12]}.patch"
-        (run_dir / patch).write_text(diff, "utf-8", newline="\n")
+        (out_dir / patch).write_text(diff, "utf-8", newline="\n")
     new = _git("ls-files", "--others", "--exclude-standard", ":/silsoc", ":/sim", ":/scripts", ":/configs")
+    return {"git_commit": _git("rev-parse", "HEAD").strip() or "unknown", "uncommitted_patch": patch,
+            "untracked_code": new.split("\n")[:-1]}     # not in the patch: commit before real runs
+
+
+def _provenance(run_dir: Path, device: str) -> dict:
     return {
-        "git_commit": _git("rev-parse", "HEAD").strip() or "unknown", "uncommitted_patch": patch,
-        "untracked_code": new.split("\n")[:-1],     # not in the patch: commit before real runs
+        **code_version(run_dir),
         "device": device, "gpu": torch.cuda.get_device_name() if device == "cuda" else None,
         "python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__,
     }
@@ -80,7 +90,7 @@ class Experiment:
         self._sensors = None
         self.env = SiliconEnv(world_params(cfg), self._feed(recorder))
         self.world = self.env.world
-        self.pool = BrainPool(self.world, device=self.device, seed=cfg["seed"])
+        self.pool = BrainPool(self.world, device=self.device, seed=cfg["seed"], **cfg["evolution"])
         self.pool.events = []
 
     def _feed(self, recorder: TraceRecorder | None) -> EnvironmentFeed:
@@ -106,6 +116,8 @@ class Experiment:
         """Learner and logger."""
         d, g = dict(self.cfg["learning"]), self.cfg["logging"]
         self.learner = Learner(self.env, self.pool, PPOConfig(**d)) if d.pop("enabled") else None
+        if self.learner is not None:
+            self.learner.graph_memory_budget = int(self.cfg["graph_memory_gb"] * 1e9)
         self.log = ParquetLogger(self.dir, self.world, self.pool, self.learner,
                                  g["metrics_every"], g["agents_every"])
 
@@ -118,18 +130,22 @@ class Experiment:
         f, w = cfg["founders"], self.world
         power = np.flatnonzero(np.asarray(w.is_power))
         n, n_pair = f["count"], round(f["pairing_fraction"] * f["count"])
+        # Shuffled, or each brain type would always start on the same power hosts.
+        kind = np.random.default_rng([cfg["seed"], 12]).permutation(n) % len(f["brains"])
         for i in range(n):
             a = w.spawn_agent(int(power[i % len(power)]), f["energy"], f["share"])
             if a < 0:
                 raise ValueError("more founders than world.max_agents")
             mode = int((i + 1) * n_pair // n > i * n_pair // n)     # pairing founders evenly spread
-            self.pool.add_agent(a, Genome(spec=BrainSpec(*f["brains"][i % len(f["brains"])]), repro_mode=mode,
+            self.pool.add_agent(a, Genome(spec=BrainSpec(*f["brains"][kind[i]]), repro_mode=mode,
                                           learning_rate=f["learning_rate"], mutation_scale=f["mutation_scale"]))
         self._attach()
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "run.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), "utf-8")
         meta = {**_provenance(run_dir, self.device), "resumes": []}
         (run_dir / "meta.json").write_text(json.dumps(meta, indent=2), "utf-8")
+        if cfg["logging"]["weights_every"]:
+            self._save_weights()  # the founders, to compare later brains with
         self.checkpoint()         # tick 0: even an early crash can be resumed
         return self
 
@@ -187,6 +203,9 @@ class Experiment:
                 why = "stopped"
                 break
         self.checkpoint()
+        if why == "extinct" or (why == "done" and self.world.tick_count >= self.cfg["ticks"]):
+            result = {"why": why, "tick": int(self.world.tick_count), "hash": f"{self.world.state_hash():016x}"}
+            (self.dir / "result.json").write_text(json.dumps(result), "utf-8")
         return why
 
     def checkpoint(self) -> None:

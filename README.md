@@ -50,6 +50,15 @@ version, sensor trace, Parquet logs, weight samples and the last two checkpoints
 are large (151 MB at 110 small brains): keep run directories outside synced folders such as
 OneDrive. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
 
+A replicated study (conditions x seeds, skill tests, verdict by rules fixed in advance) runs from one
+command, and continues if you run the same command again:
+
+```powershell
+python scripts/run_study.py configs/stage1_study.yaml --out C:\silsoc-runs\stage1 --jobs 4
+```
+
+The Stage 1 plan and its rules: `docs/stage1_plan.md`.
+
 ## Layout so far
 
 | Path | What it is |
@@ -58,7 +67,7 @@ OneDrive. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
 | `sim/bindings/` | nanobind module `silsoc._core` (thin translation layer only) |
 | `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
-| `silsoc/analysis/` | Null-model policies (random, scripted forager; comparison only), plots from run logs |
+| `silsoc/analysis/` | Null-model policies (random, scripted forager; comparison only), skill assay, plots from run logs |
 | `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
 | `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate, mutation scale, reproduction mode, kin tag; lineage ids |
 | `silsoc/evolution/` | Inheritance with mutation (Lamarckian weights, brain resizing per gate), lineage and diversity measures |
@@ -66,6 +75,7 @@ OneDrive. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
 | `silsoc/logging/` | Checkpoints and Parquet logs |
 | `silsoc/config.py`, `configs/` | Run settings: defaults and YAML files (unknown names are errors) |
 | `silsoc/experiment.py` | One recorded run: create, resume, replay |
+| `silsoc/study.py`, `docs/` | A replicated study on a frozen copy of the code, its statistics and report; the Stage 1 plan |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
 | `scripts/` | Experiment runner, benchmark, GPU check, sensor probe |
 

@@ -129,5 +129,45 @@ def plot_lineages(run_dir: str | Path, top: int = len(LINES)) -> Path:
     return _save(fig, run_dir / "plots" / "lineages.png")
 
 
+def plot_study(out: str | Path) -> list[Path]:
+    """A finished study: skill of evolved brains against every comparison (one dot per run,
+    bar: mean), and brain size and depth over time (thin: runs, thick: mean)."""
+    import json
+    out = Path(out)
+    r = json.loads((out / "report.json").read_text("utf-8"))
+    conds, kinds = list(r["runs"]), ("founders", "drift", "random", "evolved", "forager")
+    fig, ax = _figure(len(conds), len(conds), "Skill: mean lifetime in fresh worlds (one dot per run)", (10, 3.8))
+    for a, c in zip(ax, conds):
+        for i, k in enumerate(kinds):
+            y = np.array([x["lifetimes"][k] for x in r["runs"][c]])
+            color = BLUE if k == "evolved" else MUTED
+            a.plot(i + np.linspace(-0.18, 0.18, len(y)), y, "o", color=color, markersize=5, alpha=0.7, markeredgewidth=0)
+            a.hlines(y.mean(), i - 0.3, i + 0.3, color=color, linewidth=2)
+        a.set_title(c, loc="left", fontsize=9, color=INK)
+        a.set_xticks(range(len(kinds)), kinds)
+        a.set_xlabel("")
+        a.set_ylim(0, r["plan"]["assay"]["ticks"] * 1.05)
+    ax[0].set_ylabel("ticks", fontsize=8, color=MUTED)
+    paths = [_save(fig, out / "plots" / "skill.png")]
+
+    fig, ax = _figure(2, 2, "Brains over time (thin: runs, thick: mean of living runs)", (10, 3.8))
+    for a, (col, title) in zip(ax, (("hidden_mean", "Hidden size (mean)"), ("depth_mean", "Thinking depth (mean)"))):
+        for c, color in zip(conds, LINES):
+            series = []
+            for seed in r["plan"]["seeds"]:
+                m = read_table(out / "runs" / f"{c}-s{seed}", "metrics").to_pydict()
+                tick, y = np.array(m["tick"]), np.where(np.array(m["alive"]) > 0, m[col], np.nan)
+                a.plot(tick, y, color=color, linewidth=0.6, alpha=0.35)
+                series.append(dict(zip(m["tick"], y)))
+            ticks = sorted(set().union(*series))
+            y = np.array([[s.get(t, np.nan) for t in ticks] for s in series])
+            alive = np.isfinite(y).any(0)
+            a.plot(np.array(ticks)[alive], np.nanmean(y[:, alive], axis=0), color=color, linewidth=2.2, label=c)
+        a.set_title(title, loc="left", fontsize=9, color=INK)
+        a.set_ylim(bottom=0)
+    ax[1].legend(frameon=False, fontsize=8, labelcolor=INK)
+    return [*paths, _save(fig, out / "plots" / "brains.png")]
+
+
 def plot_run(run_dir: str | Path) -> list[Path]:
     return [plot_overview(run_dir), plot_actions(run_dir), plot_lineages(run_dir)]

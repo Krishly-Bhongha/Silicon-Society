@@ -110,13 +110,14 @@ def test_crash_before_the_first_tick_keeps_the_founders(full, tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_resumed_run_is_bit_identical_on_cuda(tmp_path):
-    a = Experiment.create(config(device="cuda", ticks=80), tmp_path / "a")
+    # tiny graph allowance in one of them: evicting graphs must not change results
+    a = Experiment.create(config(device="cuda", ticks=80, graph_memory_gb=0.05), tmp_path / "a")
     a.run()
     b = Experiment.create(config(device="cuda", ticks=80), tmp_path / "b")
     b.run(until=37)
     c = Experiment.resume(tmp_path / "b")
     c.run()
-    assert c.learner.budget.updates > 0
+    assert c.learner.budget.updates > 0 and a.learner.graph_evictions > 0 == c.learner.graph_evictions
     assert_same_run(a, c)
 
 

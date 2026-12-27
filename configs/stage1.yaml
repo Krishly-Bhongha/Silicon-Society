@@ -1,15 +1,19 @@
-# Stage 1 (handoff section 10): 50 agents, Give as the only social action, asexual budding,
-# conflict OFF. Everything not listed keeps its default (silsoc/config.py, WorldParams);
-# each run writes its complete settings to run.yaml.
-#
-# Open before step 12: mutation can still turn a budding line to pairing.
-ticks: 100000
+# Stage 1 (handoff section 10): 50 agents, Give as the only social action, asexual budding
+# only, conflict OFF. Everything not listed keeps its default (silsoc/config.py,
+# WorldParams); each run writes its complete settings to run.yaml.
+ticks: 30000
+graph_memory_gb: 0.8         # four worlds share the 8 GB card
 founders:
   count: 50
-  brains: [[64, 0], [128, 0]]
+  brains: [[64, 0], [64, 2], [256, 0], [256, 2]]   # room to shrink and to grow in both traits
   pairing_fraction: 0.0
+evolution:
+  mode_mutation: 0.0          # budding only: mutation cannot bring pairing back
 world:
   conflict:
     enabled: false
 sensors:
   source: live
+logging:
+  weights_every: 10000
+  weights_sample: 48

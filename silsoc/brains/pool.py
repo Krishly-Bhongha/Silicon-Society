@@ -41,10 +41,13 @@ def _mix(a: int, b: int) -> int:
 
 class BrainPool:
     def __init__(self, world, device: str | torch.device = "cpu", seed: int = 0,
-                 memory_budget: int = MEMORY_BUDGET_BYTES) -> None:
+                 memory_budget: int = MEMORY_BUDGET_BYTES, mode_mutation: float | None = None) -> None:
         self.world = world
         self.device = torch.device(device)
         self.seed = int(seed)
+        from silsoc.evolution.inherit import P_MODE
+        # chance per birth to flip budding/pairing
+        self.mode_mutation = P_MODE if mode_mutation is None else float(mode_mutation)
         self.memory_budget = int(memory_budget)
         self.memory_used = 0   # counted bytes of all living brains
         self.buckets: dict[BrainSpec, BrainBucket] = {}
@@ -182,7 +185,7 @@ class BrainPool:
             raise RuntimeError(f"agent in slot {slot} has no brain and no parent (spawn needs add_agent)")
         parents = [self._brain_of_id(pa, built)] + ([self._brain_of_id(pb, built)] if pb else [])
         genomes = [g for g, _ in parents]
-        g = child_genome(genomes, self.evo_rng)
+        g = child_genome(genomes, self.evo_rng, self.mode_mutation)
         k = int(self.evo_rng.integers(len(parents)))   # whose weights (one parent, 4.8)
         params = child_weights(parents[k][1], genomes[k].spec, g, self.evo_rng,
                                _mix(self.seed, int(w.agent_id[slot])))

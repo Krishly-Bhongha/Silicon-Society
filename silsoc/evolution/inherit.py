@@ -12,7 +12,7 @@ Mutation (all probabilities and scales proposed, DESIGN_STATUS step 10a):
   reward weights   + N(0, 0.02 * max(1, |w|))                 (drives can switch on)
   brain size       5%: one size up or down; weights cropped/padded, not re-initialised
   thinking depth   5%: +-1 (weights fit unchanged: depth reuses the same GRU)
-  repro mode       1%: flips
+  repro mode       1%: flips (a run setting: 0 keeps a budding-only world, stage 1)
   kin tag          + N(0, 0.05)  (from the parent whose weights the child carries;
                    founders' tags are N(0, 1), so lines stay recognisable for ~100s of births)
 
@@ -56,7 +56,7 @@ def mutate_spec(spec: BrainSpec, rng: np.random.Generator) -> BrainSpec:
     return BrainSpec(hidden, depth)
 
 
-def child_genome(parents: list[Genome], rng: np.random.Generator) -> Genome:
+def child_genome(parents: list[Genome], rng: np.random.Generator, p_mode: float = P_MODE) -> Genome:
     """The child's heritable traits (lineage fields are set by the pool). With two
     parents each trait comes from one of them at random; weights' parent is chosen
     separately in child_weights."""
@@ -70,7 +70,7 @@ def child_genome(parents: list[Genome], rng: np.random.Generator) -> Genome:
         mutation_scale=pick("mutation_scale") * float(np.exp(rng.normal(0.0, SIGMA_LOG))),
         repro_mode=pick("repro_mode"),
     )
-    if rng.random() < P_MODE:
+    if rng.random() < p_mode:
         g = dataclasses.replace(g, repro_mode=1 - g.repro_mode)
     return g
 

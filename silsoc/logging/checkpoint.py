@@ -33,7 +33,7 @@ FORMAT = 1
 _POOL_ARRAYS = ("reward_w", "last_logp", "last_value", "last_entropy", "last_h", "id_of", "verb_total")
 POOL_SAVED = {*_POOL_ARRAYS, "seed", "memory_budget", "memory_used", "buckets", "spec_of", "genome_of",
               "rng", "evo_rng", "lineage", "births"}
-POOL_REBUILT = {"world", "device", "events"}
+POOL_REBUILT = {"world", "device", "events", "mode_mutation"}
 ROLLOUT_SMALL = ("boot", "cur", "ptr", "job", "acc_r", "acc_d")          # one entry per slot
 ROLLOUT_ROWS = ("obs", "mask", "logp", "value", "rew", "disc", "hs")     # big: rows in use only
 ROLLOUT_SAVED = {*ROLLOUT_SMALL, *ROLLOUT_ROWS, "acts"}
