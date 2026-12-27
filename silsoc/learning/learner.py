@@ -95,17 +95,25 @@ class Learner:
 
         env.act()
         env.tick()
+        pool.sync()   # newborns get their inherited brains; the dead lose theirs
 
         alive_now = np.asarray(w.agent_alive).astype(bool)
         survivors = np.flatnonzero(self._alive & alive_now)
         if len(survivors):
-            r = (pool.reward_w[survivors] * self.signals(survivors)).sum(1) * self.reward_scale
+            sig = self.signals(survivors)
+            # child signal: births this tick (counted per parent; a pair's child counts for both)
+            kids = np.zeros(len(self._alive))
+            for _, pa, pb, _, _ in w.births_last:
+                kids[pa] += 1
+                if pb >= 0:
+                    kids[pb] += 1
+            sig[:, 1] = kids[survivors]
+            r = (pool.reward_w[survivors] * sig).sum(1) * self.reward_scale
             ro.accrue(survivors, r)
         dead = np.flatnonzero(self._alive & ~alive_now)
         if len(dead):
             ro.reset(dead)
             self.budget.reset(dead)
-            pool.sync()
         self._alive = alive_now.copy()
         return idx
 

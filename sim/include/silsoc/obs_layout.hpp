@@ -28,6 +28,8 @@ inline constexpr int kSelfDrain = 9;       // last tick's drain / kDrainNorm
 inline constexpr int kSelfThinkTicks = 10; // ticks per decision / 10 (slow-thinking factor)
 inline constexpr int kSelfRecvEnergy = 11; // energy received by gifts last tick / kGiftNorm
 inline constexpr int kSelfRecvShare = 12;  // share received last tick * kShareNorm
+inline constexpr int kSelfReproMode = 13;  // own (heritable) reproduction mode: 0 budding, 1 pairing
+inline constexpr int kSelfOfferOpen = 14;  // 1 while my mating offer is open
 
 // host and neighbour rows
 inline constexpr int kHostIsPower = 4;
@@ -45,6 +47,7 @@ inline constexpr int kAgentWear = 5;
 inline constexpr int kAgentMigrating = 6;
 inline constexpr int kAgentGaveEnergy = 7; // energy this agent gave ME last tick / kGiftNorm
 inline constexpr int kAgentGaveShare = 8;  // share this agent gave ME last tick * kShareNorm
+inline constexpr int kAgentOffersMe = 9;   // 1 if this agent has an open mating offer to ME
 
 // normalisers (keep features roughly O(1))
 inline constexpr double kShareNorm = 50.0;      // average share 1/50 -> 1
@@ -61,7 +64,11 @@ enum class Verb : std::int32_t {
     Give = 3,      // target = agent row 8..15; item energy|share; qty fraction of own
     Maintain = 4,  // spend qty fraction of maintain_max energy to remove reversible wear
     Reclaim = 5,   // request qty fraction of reclaim_rate of salvage here
-    Count = 6,
+    // Reproduce (step 10): budding mode: a child with qty fraction of my energy (after the
+    // birth cost) and of my share. Pairing mode: target = agent row; opens a mating offer,
+    // or accepts that agent's open offer to me (consent = both chose each other).
+    Reproduce = 6,
+    Count = 7,
 };
 enum class Item : std::int32_t { Energy = 0, Share = 1, Count = 2 };
 inline constexpr int kQtyBins = 4;

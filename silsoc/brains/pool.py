@@ -15,7 +15,14 @@ import numpy as np
 import torch
 
 from silsoc.brains.batched import PACKED_WIDTH, BrainBucket, init_params, sample_actions_np
-from silsoc.brains.flops import MEMORY_BUDGET_BYTES, BrainSpec, decision_flops, memory_bytes
+from silsoc.brains.flops import HIDDEN_SIZES, MEMORY_BUDGET_BYTES, BrainSpec, decision_flops, memory_bytes
+
+
+def child_reserve(spec: BrainSpec) -> int:
+    """Memory a child of this brain may need: one hidden size up (a size mutation),
+    since depth does not change memory. Conservative: a birth never overshoots."""
+    i = min(HIDDEN_SIZES.index(spec.hidden) + 1, len(HIDDEN_SIZES) - 1)
+    return memory_bytes(BrainSpec(HIDDEN_SIZES[i], spec.depth))
 
 
 class MemoryBudgetExceeded(RuntimeError):
@@ -56,6 +63,15 @@ class BrainPool:
         # Each agent's hidden state after its latest decision (zero-padded to 512). It is
         # also the state its NEXT decision starts from (h only changes at decisions).
         self.last_h = np.zeros((m, 512), np.float32)
+        # Which agent (world id) each slot's brain belongs to; 0 = no brain. A slot whose
+        # world id differs holds a stale brain (its owner died) or a newborn without one.
+        self.id_of = np.zeros(m, np.uint64)
+        self.evo_rng = np.random.default_rng(_mix(self.seed, 2))   # inheritance + mutation
+        # Lineage of every genome that ever lived (gene's-eye record, step 10):
+        # world id -> (parent ids, founder id, generation, birth tick).
+        self.lineage: dict[int, tuple] = {}
+        self.births = 0
+        self.world.memory_free = float(self.memory_budget)
 
     # ---- membership ----
     def fits(self, spec: BrainSpec) -> bool:
@@ -74,8 +90,14 @@ class BrainPool:
             raise MemoryBudgetExceeded(
                 f"{memory_bytes(spec)} B brain does not fit: {self.memory_used} of "
                 f"{self.memory_budget} B used")
+        wid = int(self.world.agent_id[agent])
+        if genome.genome_id < 0:   # a founder: its own line
+            import dataclasses
+            genome = dataclasses.replace(genome, genome_id=wid, founder=wid)
+        self.lineage.setdefault(wid, (genome.parents, genome.founder, genome.generation,
+                                      int(self.world.tick_count)))
         if params is None:
-            params = init_params(spec, _mix(self.seed, int(self.world.agent_id[agent])))
+            params = init_params(spec, _mix(self.seed, wid))
         b = self.buckets.get(spec)
         if b is None:
             b = self.buckets[spec] = BrainBucket(spec, self.device)
@@ -84,7 +106,12 @@ class BrainPool:
         self.genome_of[agent] = genome
         self.reward_w[agent] = genome.reward_w
         self.memory_used += memory_bytes(spec)
+        self.id_of[agent] = wid
+        self.last_h[agent] = 0.0
         self.world.set_decision_cost(agent, float(decision_flops(spec)))
+        self.world.set_repro_mode(agent, genome.repro_mode)
+        self.world.set_child_mem(agent, float(child_reserve(spec)))
+        self.world.memory_free = float(self.memory_budget - self.memory_used)
 
     def remove_agent(self, agent: int) -> None:
         spec = self.spec_of.pop(agent)
@@ -92,14 +119,65 @@ class BrainPool:
         self.reward_w[agent] = 0.0
         self.last_h[agent] = 0.0
         self.memory_used -= memory_bytes(spec)
+        self.id_of[agent] = 0
         b = self.buckets[spec]
         b.remove(b.agents.index(agent))
+        self.world.memory_free = float(self.memory_budget - self.memory_used)
 
     def sync(self) -> None:
-        """Drop the brains of agents that died in the world."""
-        alive = np.asarray(self.world.agent_alive)
-        for agent in [a for a in self.spec_of if not alive[a]]:
+        """Bring the brains in line with the world: give newborns their inherited brains,
+        then drop the brains of agents that died. Safe to call at any time and any number
+        of times; correct even if several ticks passed (newborns are handled in birth
+        order, and every child is built BEFORE any stale brain is dropped, because a
+        parent may have died in the very tick it gave birth)."""
+        w = self.world
+        alive = np.asarray(w.agent_alive).astype(bool)
+        ids = np.asarray(w.agent_id)
+        newborn = np.flatnonzero(alive & (ids != self.id_of))
+        stale = np.flatnonzero((self.id_of != 0) & (~alive | (ids != self.id_of)))
+        if len(newborn) == 0 and len(stale) == 0:
+            return
+        children = []
+        built: dict[int, tuple] = {}   # world id -> (genome, params) of children built now
+        for slot in sorted(newborn.tolist(), key=lambda s: int(ids[s])):
+            children.append((slot, *self._build_child(slot, built)))
+            built[int(ids[slot])] = children[-1][1:]
+        for agent in stale.tolist():
             self.remove_agent(agent)
+        for slot, genome, params in children:
+            self.add_agent(slot, genome, params)
+            self.births += 1
+
+    def _brain_of_id(self, wid: int, built: dict):
+        """(genome, CPU params) of the agent with world id wid: a brain in the pool (its
+        owner may already be dead in the world), or a child built earlier in this sync."""
+        if wid in built:
+            return built[wid]
+        slots = np.flatnonzero(self.id_of == np.uint64(wid))
+        if len(slots) == 0:
+            raise RuntimeError(f"parent {wid} has no brain: pool.sync() was skipped too long")
+        a = int(slots[0])
+        b = self.buckets[self.spec_of[a]]
+        r = b.agents.index(a)
+        return self.genome_of[a], {k: t[r].detach().cpu() for k, t in b.P.items()}
+
+    def _build_child(self, slot: int, built: dict):
+        from silsoc.evolution.inherit import child_genome, child_weights
+        w = self.world
+        pa, pb = int(w.agent_parent_a[slot]), int(w.agent_parent_b[slot])
+        if pa == 0:
+            raise RuntimeError(f"agent in slot {slot} has no brain and no parent (spawn needs add_agent)")
+        parents = [self._brain_of_id(pa, built)] + ([self._brain_of_id(pb, built)] if pb else [])
+        genomes = [g for g, _ in parents]
+        g = child_genome(genomes, self.evo_rng)
+        k = int(self.evo_rng.integers(len(parents)))   # whose weights (one parent, 4.8)
+        params = child_weights(parents[k][1], genomes[k].spec, g, self.evo_rng,
+                               _mix(self.seed, int(w.agent_id[slot])))
+        import dataclasses
+        g = dataclasses.replace(
+            g, genome_id=int(w.agent_id[slot]), parents=tuple(x for x in (pa, pb) if x),
+            founder=genomes[k].founder, generation=1 + max(x.generation for x in genomes))
+        return g, params
 
     def hidden(self, agent: int) -> torch.Tensor:
         b = self.buckets[self.spec_of[agent]]
@@ -156,7 +234,9 @@ class BrainPool:
         rows = [out.numpy()[dec] for _, dec, _, out in jobs]
         packed = np.concatenate([r[:, :PACKED_WIDTH] for r in rows])
         masks = np.concatenate([mask[dec] for _, dec, mask, _ in jobs])
-        acts, logp, ent, value = sample_actions_np(packed, masks, self.rng)
+        from silsoc.brains.batched import L
+        pair = obs_all[who, L.kSelf, L.kSelfReproMode] > 0.5   # pairing-mode deciders
+        acts, logp, ent, value = sample_actions_np(packed, masks, self.rng, pair)
         start = 0
         for r in rows:  # hidden states after this decision
             k, H = r.shape[0], r.shape[1] - PACKED_WIDTH

@@ -57,6 +57,16 @@ struct WorldParams {
     int max_agents = 500;
     BodyParams body;
     ComputeParams compute;
+    // Reproduction (step 10, proposed): building a child's body costs energy (becomes heat
+    // at the host), split between the parents; a mating offer stays open this many ticks.
+    double birth_cost = 50.0;
+    // Minimum viable child (step 10a, finding 3): a birth fails, at no cost, unless the
+    // child would get at least this much energy and enough share to run this many
+    // decisions per tick. The parents' decision cost stands in for the child's (its brain
+    // may still mutate); for a pair, the larger one. A process that cannot run never starts.
+    double min_child_energy = 100.0;
+    double min_child_think = 1.0;
+    int offer_ticks = 10;
 };
 
 // Per-tick inputs from outside the simulation (live sensors or a replayed trace, step 6).
@@ -99,6 +109,16 @@ struct Agents {
     std::vector<double> harvest_request;  // energy requested this tick (resolved in tick())
     std::vector<double> recv_energy;      // energy received by gifts in the last tick
     std::vector<double> recv_share;       // share received by gifts in the last tick
+    // Reproduction (step 10). repro_mode is a heritable trait set from the genome.
+    std::vector<std::uint8_t> repro_mode;    // 0 budding, 1 pairing
+    std::vector<std::uint64_t> offer_to;     // id of the agent I offered to mate with (0: none)
+    std::vector<std::int64_t> offer_expiry;  // last tick the offer is open
+    std::vector<double> offer_frac;          // fraction I committed when offering
+    std::vector<std::uint64_t> parent_a;     // ids of the parents (0: founder / none)
+    std::vector<std::uint64_t> parent_b;
+    // Memory a child of this agent would need (bytes; set by the brain pool from the
+    // genome, conservatively one brain size up). Births draw it from memory_free.
+    std::vector<double> child_mem;
 };
 
 // One resolved transfer between two agents (kept for one tick so the receiver's
@@ -108,6 +128,16 @@ struct Gift {
     int to = -1;
     double energy = 0;
     double share = 0;
+};
+
+// A birth request (queued by apply_actions, resolved in tick()) and a resolved birth.
+struct BirthRequest {
+    int a = -1, b = -1;         // parents (b = -1 for budding)
+    double frac_a = 0, frac_b = 0;
+};
+struct Birth {
+    int child = -1, parent_a = -1, parent_b = -1;
+    double energy = 0, share = 0;
 };
 
 // Every unit of energy that enters, moves or leaves, for one tick.
@@ -126,11 +156,15 @@ struct EnergyLedger {
     double given_energy = 0;      // energy moved between agents by Give
     double given_share = 0;       // share moved between agents by Give
     double maintain_energy = 0;   // energy spent on maintenance (part of `drained`)
+    double birth_cost = 0;        // energy spent building children's bodies (part of `drained`)
+    double born_energy = 0;       // energy moved from parents to children
+    double born_share = 0;        // share moved from parents to children
     std::int64_t deaths = 0;
     std::int64_t births = 0;
     std::int64_t decisions = 0;   // decisions completed
     std::int64_t actions = 0;     // non-noop actions applied
     std::int64_t invalid_actions = 0;  // actions that could not apply (bad/stale target, ...)
+    std::int64_t failed_births = 0;    // birth requests that could not be met (no slot, energy, ...)
 };
 
 class World {
@@ -164,6 +198,15 @@ public:
     double request_reclaim(int agent, double share);
     // FLOPs one decision of this agent's brain costs (set by the brain, step 8).
     void set_decision_cost(int agent, double flops);
+    // Heritable reproduction mode (0 budding, 1 pairing), set from the genome.
+    void set_repro_mode(int agent, int mode);
+    // Memory accounting for births (set by the brain pool): bytes a child of gent`n    // would need, and bytes still free in the world's memory budget. Each birth draws
+    // its child_mem from memory_free; a birth that would not fit fails.
+    void set_child_mem(int agent, double bytes);
+    void set_memory_free(double bytes) { memory_free_ = bytes; }
+    double memory_free() const { return memory_free_; }
+    // Births resolved in the last tick (children's slots and their parents).
+    const std::vector<Birth>& births_last() const { return births_last_; }
 
     // ---- think phase ----
     void think();
@@ -207,6 +250,10 @@ private:
     void apply_one(int agent);
     bool do_give(int agent, int target_row, int item, double frac);
     void maintain(int agent, double frac);
+    bool do_reproduce(int agent, int target_row, double frac);
+    void resolve_births();
+    int free_slot() const;
+    void init_slot(int slot, int site, double energy, double share);
     void resolve_harvests();
     void resolve_gifts();
     void apply_inflow(const Environment& env);
@@ -237,6 +284,9 @@ private:
     std::vector<std::int32_t> act_verb_, act_target_, act_qty_, act_item_;
     std::vector<Gift> gifts_pending_;  // queued this tick, resolved in tick()
     std::vector<Gift> gifts_last_;     // resolved last tick (visible in observations)
+    std::vector<BirthRequest> births_pending_;
+    double memory_free_ = 1e300;  // unlimited until a brain pool sets it
+    std::vector<Birth> births_last_;
     EnergyLedger cur_, last_, total_;
 };
 

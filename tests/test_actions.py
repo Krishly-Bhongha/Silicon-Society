@@ -296,8 +296,9 @@ def test_protocol_errors():
 
 # ---- full loop with the baselines -----------------------------------------------------
 
-def make_env(seed, n=50):
+def make_env(seed, n=50, birth_cost=50.0):
     p = _core.WorldParams()
+    p.birth_cost = birth_cost
     p.graph.seed = seed
     env = SiliconEnv(p, EnvironmentFeed.scripted(lambda t: PLUGGED, InflowMapping()))
     rng = np.random.default_rng(seed)
@@ -351,7 +352,7 @@ def test_scripted_forager_outlives_random():
     # three-line "go to power and harvest" rule must beat random behaviour.
     alive = {}
     for name, policy in (("random", RandomPolicy(seed=3)), ("forager", ForagerPolicy(seed=3))):
-        env = make_env(seed=17)
+        env = make_env(seed=17, birth_cost=1e9)   # survival only: nobody can afford a birth
         for _ in range(2000):
             env.step(policy)
         alive[name] = env.world.n_alive

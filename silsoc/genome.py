@@ -30,11 +30,23 @@ def gen0_reward() -> np.ndarray:
     return GEN0_REWARD.copy()
 
 
+# Weight noise per birth, relative to each tensor's RMS. 0.01 and 0.03 gave selection nothing
+# to act on; 0.3 was the best of those measured (DESIGN_STATUS, step 10a finding 5).
+GEN0_MUTATION_SCALE = 0.3
+
+
 @dataclass
 class Genome:
     spec: BrainSpec = field(default_factory=BrainSpec)
     reward_w: np.ndarray = field(default_factory=gen0_reward)   # [N_SIGNALS]
     learning_rate: float = GEN0_LEARNING_RATE                   # heritable (5.1)
+    mutation_scale: float = GEN0_MUTATION_SCALE                 # heritable (5.1)
+    repro_mode: int = 0                                         # 0 budding, 1 pairing (4.8)
+    # Lineage (gene's-eye bookkeeping, not heritable traits): set by the pool.
+    genome_id: int = -1
+    parents: tuple = ()          # genome ids of the parent(s); () for founders
+    founder: int = -1            # genome id of the generation-0 ancestor (weights' line)
+    generation: int = 0
 
     def __post_init__(self) -> None:
         self.reward_w = np.asarray(self.reward_w, dtype=np.float64)
@@ -42,3 +54,7 @@ class Genome:
             raise ValueError(f"reward_w must have {N_SIGNALS} weights {REWARD_SIGNALS}")
         if not self.learning_rate > 0:
             raise ValueError("learning_rate must be positive")
+        if not self.mutation_scale >= 0:
+            raise ValueError("mutation_scale must be >= 0")
+        if self.repro_mode not in (0, 1):
+            raise ValueError("repro_mode must be 0 (budding) or 1 (pairing)")

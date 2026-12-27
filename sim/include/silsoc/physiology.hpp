@@ -47,8 +47,8 @@ struct ComputeParams {
     // loses share * wear_share_loss * w. At w = 1 that is a half-life of ~7,000 ticks.
     double wear_share_loss = 1.0e-4;
     // Reclaiming salvage: at most this much share per agent per tick (an average dead
-    // agent's 0.02 share takes one agent 200 ticks), and energy per unit share reclaimed.
-    double reclaim_rate = 1.0e-4;
+    // agent's 0.02 share takes one agent 20 ticks; 1e-4 until step 10a finding 3), and energy per unit share reclaimed.
+    double reclaim_rate = 1.0e-3;
     double reclaim_energy_per_share = 2000.0;  // 0.02 share costs 40 energy (~70 idle ticks)
 };
 

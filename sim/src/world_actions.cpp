@@ -60,6 +60,8 @@ void World::observe(int a, const std::vector<std::vector<int>>& at_site) {
         r[kSelfThinkTicks] = f(std::min(ticks, 100.0) / 10.0);
         r[kSelfRecvEnergy] = f(agents_.recv_energy[a] / kGiftNorm);
         r[kSelfRecvShare] = f(agents_.recv_share[a] * kShareNorm);
+        r[kSelfReproMode] = agents_.repro_mode[a] ? 1.0f : 0.0f;
+        r[kSelfOfferOpen] = (agents_.offer_to[a] != 0 && agents_.offer_expiry[a] >= tick_) ? 1.0f : 0.0f;
     }
 
     // ---- hosts: the current one and up to 6 neighbours ----
@@ -119,6 +121,7 @@ void World::observe(int a, const std::vector<std::vector<int>>& at_site) {
         }
         r[kAgentGaveEnergy] = f(ge / kGiftNorm);
         r[kAgentGaveShare] = f(gs * kShareNorm);
+        r[kAgentOffersMe] = (agents_.offer_to[j] == agents_.id[a] && agents_.offer_expiry[j] >= tick_) ? 1.0f : 0.0f;
     }
 }
 
@@ -171,6 +174,9 @@ void World::apply_one(int a) {
         case Verb::Reclaim:
             request_reclaim(a, frac * params_.compute.reclaim_rate);
             break;
+        case Verb::Reproduce:
+            ok = do_reproduce(a, target, frac);
+            break;
         default:
             ok = false;
     }
@@ -203,6 +209,37 @@ bool World::do_give(int a, int target_row, int item, double frac) {
         return false;
     }
     gifts_pending_.push_back(g);
+    return true;
+}
+
+bool World::do_reproduce(int a, int target_row, double frac) {
+    if (agents_.dest[a] >= 0) return false;  // a migrating process cannot fork
+    if (agents_.repro_mode[a] == 0) {        // budding: one parent
+        births_pending_.push_back({a, -1, frac, 0.0});
+        return true;
+    }
+    // Pairing: the target must still be the agent seen in the snapshot, here, not leaving.
+    const int i = target_row - kAgent0;
+    if (i < 0 || i >= kMaxAgents) return false;
+    const auto base = static_cast<std::size_t>(a);
+    const int j = obs_agent_slot_[base * kMaxAgents + i];
+    if (j < 0 || !agents_.alive[j] || agents_.id[j] != obs_ids_[base * kEntities + target_row] ||
+        agents_.site[j] != agents_.site[a] || agents_.dest[j] >= 0) {
+        return false;
+    }
+    if (agents_.offer_to[j] == agents_.id[a] && agents_.offer_expiry[j] >= tick_) {
+        // j offered to mate with me and I choose j: consent on both sides -> a birth.
+        births_pending_.push_back({j, a, agents_.offer_frac[j], frac});
+        agents_.offer_to[j] = 0;
+        agents_.offer_expiry[j] = -1;
+        agents_.offer_to[a] = 0;
+        agents_.offer_expiry[a] = -1;
+        return true;
+    }
+    // Otherwise open (or replace) my offer to j; j must choose me within offer_ticks.
+    agents_.offer_to[a] = agents_.id[j];
+    agents_.offer_expiry[a] = tick_ + params_.offer_ticks;
+    agents_.offer_frac[a] = frac;
     return true;
 }
 
@@ -275,6 +312,80 @@ void World::resolve_gifts() {
     }
     gifts_last_ = std::move(resolved);
     gifts_pending_.clear();
+}
+
+void World::resolve_births() {
+    // In queue order (agent slot order). Each parent takes part in at most one birth per
+    // tick. A birth needs a free slot (population cap), parents alive, not migrating,
+    // together, and able to pay their part of the birth cost; otherwise it fails and
+    // costs nothing. Energy and share move from parents to the child (conserved); the
+    // birth cost becomes heat at the host.
+    births_last_.clear();
+    std::vector<std::uint8_t> used(params_.max_agents, 0);
+    const double store_max = params_.body.store_max;
+    for (const BirthRequest& r : births_pending_) {
+        const int ps[2] = {r.a, r.b};
+        const double fr[2] = {r.frac_a, r.frac_b};
+        const int np = r.b >= 0 ? 2 : 1;
+        const double cost_each = params_.birth_cost / np;
+        const int site = agents_.site[r.a];
+        bool ok = true;
+        for (int k = 0; k < np; ++k) {
+            const int p = ps[k];
+            ok = ok && agents_.alive[p] && !used[p] && agents_.dest[p] < 0 &&
+                 agents_.site[p] == site && agents_.energy[p] >= cost_each;
+        }
+        const double mem = r.b >= 0 ? std::max(agents_.child_mem[r.a], agents_.child_mem[r.b])
+                                    : agents_.child_mem[r.a];
+        const int slot = ok ? free_slot() : -1;
+        if (!ok || slot < 0 || mem > memory_free_) {
+            ++cur_.failed_births;
+            continue;
+        }
+        double e[2] = {0, 0}, sh[2] = {0, 0}, e_total = 0, sh_total = 0;
+        for (int k = 0; k < np; ++k) {
+            const int p = ps[k];
+            e[k] = fr[k] * (agents_.energy[p] - cost_each);
+            sh[k] = fr[k] * agents_.share[p];
+            e_total += e[k];
+            sh_total += sh[k];
+        }
+        // Minimum viable child, checked before anything moves (see WorldParams).
+        const double think = r.b >= 0
+            ? std::max(agents_.decision_cost[r.a], agents_.decision_cost[r.b])
+            : agents_.decision_cost[r.a];
+        if (e_total < params_.min_child_energy ||
+            sh_total * params_.compute.budget_flops < params_.min_child_think * think) {
+            ++cur_.failed_births;
+            continue;
+        }
+        const double scale = e_total > store_max ? store_max / e_total : 1.0;  // child's store
+        e_total = 0;
+        for (int k = 0; k < np; ++k) {
+            const int p = ps[k];
+            e[k] *= scale;
+            agents_.energy[p] -= cost_each + e[k];
+            agents_.share[p] -= sh[k];
+            e_total += e[k];
+            used[p] = 1;
+            cur_.drained += cost_each;
+            cur_.birth_cost += cost_each;
+            add_heat(site, cost_each);
+        }
+        init_slot(slot, site, e_total, sh_total);
+        memory_free_ -= mem;
+        agents_.parent_a[slot] = agents_.id[r.a];
+        agents_.parent_b[slot] = r.b >= 0 ? agents_.id[r.b] : 0;
+        agents_.child_mem[slot] = agents_.child_mem[r.a];  // until the pool sets the child's own
+        agents_.repro_mode[slot] = agents_.repro_mode[r.a];  // Python sets the inherited mode
+        agents_.decision_cost[slot] = agents_.decision_cost[r.a];
+        used[slot] = 1;  // a newborn does not reproduce in its birth tick
+        cur_.born_energy += e_total;
+        cur_.born_share += sh_total;
+        ++cur_.births;
+        births_last_.push_back({slot, r.a, r.b, e_total, sh_total});
+    }
+    births_pending_.clear();
 }
 
 }  // namespace silsoc

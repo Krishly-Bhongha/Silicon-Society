@@ -44,6 +44,13 @@ World::World(const WorldParams& p)
     agents_.harvest_request.assign(m, 0.0);
     agents_.recv_energy.assign(m, 0.0);
     agents_.recv_share.assign(m, 0.0);
+    agents_.repro_mode.assign(m, 0);
+    agents_.offer_to.assign(m, 0);
+    agents_.offer_expiry.assign(m, -1);
+    agents_.offer_frac.assign(m, 0.0);
+    agents_.parent_a.assign(m, 0);
+    agents_.parent_b.assign(m, 0);
+    agents_.child_mem.assign(m, 0.0);
 
     using namespace layout;
     obs_.assign(m * kEntities * kFeatures, 0.0f);
@@ -99,15 +106,21 @@ int World::spawn_agent(int site, double energy, double share) {
     if (share < 0 || total_shares() + share > 1.0 + 1e-12) {
         throw std::invalid_argument("spawn_agent: total shares would exceed 1");
     }
-    int slot = -1;
-    for (int a = 0; a < params_.max_agents; ++a) {
-        if (!agents_.alive[a]) {
-            slot = a;
-            break;
-        }
-    }
+    const int slot = free_slot();
     if (slot < 0) return -1;
+    init_slot(slot, site, energy, share);
+    cur_.endowed += energy;
+    return slot;
+}
 
+int World::free_slot() const {
+    for (int a = 0; a < params_.max_agents; ++a) {
+        if (!agents_.alive[a]) return a;
+    }
+    return -1;  // the world is full (population cap)
+}
+
+void World::init_slot(int slot, int site, double energy, double share) {
     agents_.alive[slot] = 1;
     agents_.id[slot] = next_id_++;
     agents_.energy[slot] = energy;
@@ -127,9 +140,26 @@ int World::spawn_agent(int site, double energy, double share) {
     agents_.harvest_request[slot] = 0;
     agents_.recv_energy[slot] = 0;
     agents_.recv_share[slot] = 0;
+    agents_.repro_mode[slot] = 0;
+    agents_.offer_to[slot] = 0;
+    agents_.offer_expiry[slot] = -1;
+    agents_.offer_frac[slot] = 0;
+    agents_.parent_a[slot] = 0;
+    agents_.parent_b[slot] = 0;
+    agents_.child_mem[slot] = 0;
     clear_observation(slot);
-    cur_.endowed += energy;
-    return slot;
+}
+
+void World::set_repro_mode(int a, int mode) {
+    if (a < 0 || a >= params_.max_agents) throw std::out_of_range("set_repro_mode: bad agent");
+    if (mode != 0 && mode != 1) throw std::invalid_argument("set_repro_mode: mode must be 0 or 1");
+    agents_.repro_mode[a] = static_cast<std::uint8_t>(mode);
+}
+
+void World::set_child_mem(int a, double bytes) {
+    if (a < 0 || a >= params_.max_agents) throw std::out_of_range("set_child_mem: bad agent");
+    if (!(bytes >= 0)) throw std::invalid_argument("set_child_mem: bytes must be >= 0");
+    agents_.child_mem[a] = bytes;
 }
 
 void World::close_genesis() {
@@ -159,6 +189,8 @@ void World::kill(int a) {
     agents_.dest[a] = -1;
     agents_.transit_left[a] = 0;
     agents_.flops_used[a] = 0;
+    agents_.offer_to[a] = 0;
+    agents_.offer_expiry[a] = -1;
     ++cur_.deaths;
 }
 
@@ -395,6 +427,7 @@ void World::tick(const Environment& env) {
     resolve_harvests();  // before gifts, so gift space accounts for harvested energy
     resolve_gifts();
     resolve_reclaims();
+    resolve_births();   // after transfers, before physics: children pay drain this tick
     agents_physics();   // uses this tick's temperatures, before shedding
     apply_inflow(env);
     shed_heat(env);
@@ -417,6 +450,10 @@ void World::tick(const Environment& env) {
     total_.given_energy += cur_.given_energy;
     total_.given_share += cur_.given_share;
     total_.maintain_energy += cur_.maintain_energy;
+    total_.birth_cost += cur_.birth_cost;
+    total_.born_energy += cur_.born_energy;
+    total_.born_share += cur_.born_share;
+    total_.failed_births += cur_.failed_births;
     total_.deaths += cur_.deaths;
     total_.births += cur_.births;
     total_.decisions += cur_.decisions;
@@ -457,6 +494,21 @@ std::uint64_t World::state_hash() const {
     f.vec(agents_.harvest_request);
     f.vec(agents_.recv_energy);
     f.vec(agents_.recv_share);
+    f.vec(agents_.repro_mode);
+    f.vec(agents_.offer_to);
+    f.vec(agents_.offer_expiry);
+    f.vec(agents_.offer_frac);
+    f.vec(agents_.parent_a);
+    f.vec(agents_.parent_b);
+    f.vec(agents_.child_mem);
+    f.pod(memory_free_);
+    // field by field: struct padding bytes are indeterminate and must never be hashed
+    for (const BirthRequest& r : births_pending_) {
+        f.pod(r.a); f.pod(r.b); f.pod(r.frac_a); f.pod(r.frac_b);
+    }
+    for (const Birth& b : births_last_) {
+        f.pod(b.child); f.pod(b.parent_a); f.pod(b.parent_b); f.pod(b.energy); f.pod(b.share);
+    }
     const std::uint8_t flags[3] = {genesis_done_, thought_this_tick_, acted_this_tick_};
     f.bytes(flags, sizeof flags);
     f.bytes(rng_actions_.state(), 4 * sizeof(std::uint64_t));

@@ -153,17 +153,26 @@ def forward_sequence(spec: BrainSpec, P: dict[str, torch.Tensor], obs: torch.Ten
 # ---- action sampling (factored heads with verb-conditional masks) --------------------
 
 V = L.Verb
-_USES_QTY = {int(V.Harvest.value), int(V.Give.value), int(V.Maintain.value), int(V.Reclaim.value)}
+_USES_QTY = {int(V.Harvest.value), int(V.Give.value), int(V.Maintain.value), int(V.Reclaim.value),
+             int(V.Reproduce.value)}
 
 
-def target_rows_for(verb: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Rows a verb may point at: Move -> neighbour hosts, Give -> co-located agents."""
+def pair_mode_of(obs: torch.Tensor) -> torch.Tensor:
+    """Each agent's (heritable) reproduction mode, read from its own self row."""
+    return obs[..., L.kSelf, L.kSelfReproMode] > 0.5
+
+
+def target_rows_for(verb: torch.Tensor, mask: torch.Tensor, pair: torch.Tensor | None = None) -> torch.Tensor:
+    """Rows a verb may point at: Move -> neighbour hosts, Give -> co-located agents,
+    Reproduce -> co-located agents only for pairing-mode agents (budding has no target)."""
     E = mask.shape[1]
     rows = torch.arange(E, device=mask.device)
     nbr = (rows >= L.kNbr0) & (rows < L.kNbr0 + L.kMaxNbr)
     agt = (rows >= L.kAgent0) & (rows < L.kAgent0 + L.kMaxAgents)
     is_move = (verb == int(V.Move.value))[:, None]
     is_give = (verb == int(V.Give.value))[:, None]
+    if pair is not None:
+        is_give = is_give | ((verb == int(V.Reproduce.value)) & pair)[:, None]
     return mask & ((is_move & nbr) | (is_give & agt))
 
 
@@ -174,14 +183,15 @@ def _masked_logp(logits: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
     return torch.log_softmax(x, dim=1)
 
 
-def action_logp(o: dict[str, torch.Tensor], mask: torch.Tensor, acts: dict[str, torch.Tensor]):
+def action_logp(o: dict[str, torch.Tensor], mask: torch.Tensor, acts: dict[str, torch.Tensor],
+                pair: torch.Tensor | None = None):
     """Log-probability of given factored actions under the brain's outputs (torch, for
     PPO's re-evaluation in step 9). Only the parts an action uses contribute: target
     for Move/Give (when a valid row exists), item for Give, qty for verbs with an amount.
     Returns (log-prob, verb entropy)."""
     verb = acts["verb"]
     lp_verb = torch.log_softmax(o["verb"], dim=1)
-    allowed = target_rows_for(verb, mask)
+    allowed = target_rows_for(verb, mask, pair)
     lp_tgt = _masked_logp(o["target"], allowed)
     lp_item = torch.log_softmax(o["item"], dim=1)
     lp_qty = torch.log_softmax(o["qty"], dim=1)
@@ -241,7 +251,8 @@ _AGT_ROWS = (_ROWS >= L.kAgent0) & (_ROWS < L.kAgent0 + L.kMaxAgents)
 _QTY_VERBS = np.array(sorted(_USES_QTY))
 
 
-def sample_actions_np(packed: np.ndarray, mask: np.ndarray, rng: np.random.Generator):
+def sample_actions_np(packed: np.ndarray, mask: np.ndarray, rng: np.random.Generator,
+                      pair: np.ndarray | None = None):
     """Sample factored actions on the CPU from packed logits [k, PACKED_WIDTH].
     Gumbel-max sampling: argmax(logits + Gumbel noise) draws exactly from softmax(logits).
     Returns (actions dict of int arrays, log-prob, verb entropy, value); log-probs
@@ -252,6 +263,8 @@ def sample_actions_np(packed: np.ndarray, mask: np.ndarray, rng: np.random.Gener
 
     is_move = (verb == int(V.Move.value))[:, None]
     is_give_col = (verb == int(V.Give.value))[:, None]
+    if pair is not None:
+        is_give_col = is_give_col | ((verb == int(V.Reproduce.value)) & pair)[:, None]
     allowed = mask.astype(bool) & ((is_move & _NBR_ROWS) | (is_give_col & _AGT_ROWS))
     has = allowed.any(axis=1)
     tl = np.where(allowed, x[:, PACKED["target"]], -np.inf)

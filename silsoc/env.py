@@ -56,4 +56,10 @@ class SiliconEnv:
             policy(self, idx)
         self.act()
         self.tick()
+        # A policy that keeps per-agent state (a BrainPool) catches up with the world's
+        # births and deaths right away, so a newborn's first observation already shows
+        # its own inherited traits.
+        sync = getattr(policy, "sync", None)
+        if sync is not None:
+            sync()
         return idx

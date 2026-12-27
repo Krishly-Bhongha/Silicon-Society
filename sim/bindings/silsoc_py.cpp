@@ -126,6 +126,10 @@ NB_MODULE(_core, m) {
         .def_rw("max_agents", &WorldParams::max_agents)
         .def_rw("body", &WorldParams::body)
         .def_rw("compute", &WorldParams::compute)
+        .def_rw("birth_cost", &WorldParams::birth_cost)
+        .def_rw("offer_ticks", &WorldParams::offer_ticks)
+        .def_rw("min_child_energy", &WorldParams::min_child_energy)
+        .def_rw("min_child_think", &WorldParams::min_child_think)
         .def_rw("graph", &WorldParams::graph)
         .def_rw("n_power_sites", &WorldParams::n_power_sites)
         .def_rw("inflow_total", &WorldParams::inflow_total)
@@ -162,6 +166,10 @@ NB_MODULE(_core, m) {
         .def_ro("given_energy", &EnergyLedger::given_energy)
         .def_ro("given_share", &EnergyLedger::given_share)
         .def_ro("maintain_energy", &EnergyLedger::maintain_energy)
+        .def_ro("birth_cost", &EnergyLedger::birth_cost)
+        .def_ro("born_energy", &EnergyLedger::born_energy)
+        .def_ro("born_share", &EnergyLedger::born_share)
+        .def_ro("failed_births", &EnergyLedger::failed_births)
         .def_ro("actions", &EnergyLedger::actions)
         .def_ro("invalid_actions", &EnergyLedger::invalid_actions);
 
@@ -176,10 +184,13 @@ NB_MODULE(_core, m) {
         LAYOUT(kSelfEnergy); LAYOUT(kSelfShare); LAYOUT(kSelfWearRev); LAYOUT(kSelfWearIrr);
         LAYOUT(kSelfAge); LAYOUT(kSelfDrain); LAYOUT(kSelfThinkTicks); LAYOUT(kSelfRecvEnergy);
         LAYOUT(kSelfRecvShare);
+        LAYOUT(kSelfReproMode);
+        LAYOUT(kSelfOfferOpen);
         LAYOUT(kHostIsPower); LAYOUT(kHostEnergy); LAYOUT(kHostCap); LAYOUT(kHostInflow);
         LAYOUT(kHostTemp); LAYOUT(kHostSalvage); LAYOUT(kHostCrowd); LAYOUT(kHostTravel);
         LAYOUT(kAgentAge); LAYOUT(kAgentWear); LAYOUT(kAgentMigrating); LAYOUT(kAgentGaveEnergy);
         LAYOUT(kAgentGaveShare);
+        LAYOUT(kAgentOffersMe);
         LAYOUT(kShareNorm); LAYOUT(kAgeNorm); LAYOUT(kDrainNorm); LAYOUT(kGiftNorm);
         LAYOUT(kHostEnergyNorm); LAYOUT(kQtyBins);
 #undef LAYOUT
@@ -191,6 +202,7 @@ NB_MODULE(_core, m) {
             .value("Give", L::Verb::Give)
             .value("Maintain", L::Verb::Maintain)
             .value("Reclaim", L::Verb::Reclaim)
+            .value("Reproduce", L::Verb::Reproduce)
             .value("Count", L::Verb::Count);
         nb::enum_<L::Item>(lm, "Item")
             .value("Energy", L::Item::Energy)
@@ -221,6 +233,18 @@ NB_MODULE(_core, m) {
              nb::arg("agents").noconvert(), nb::arg("flops").noconvert(), nb::arg("granted").noconvert())
         .def("request_reclaim", &World::request_reclaim, nb::arg("agent"), nb::arg("share"))
         .def("set_decision_cost", &World::set_decision_cost, nb::arg("agent"), nb::arg("flops"))
+        .def("set_repro_mode", &World::set_repro_mode, nb::arg("agent"), nb::arg("mode"))
+        .def("set_child_mem", &World::set_child_mem, nb::arg("agent"), nb::arg("bytes"))
+        .def_prop_rw("memory_free", &World::memory_free, &World::set_memory_free)
+        // Births resolved in the last tick: list of (child, parent_a, parent_b, energy, share);
+        // parent_b = -1 for budding.
+        .def_prop_ro("births_last", [](const World& w) {
+            nb::list out;
+            for (const Birth& b : w.births_last()) {
+                out.append(nb::make_tuple(b.child, b.parent_a, b.parent_b, b.energy, b.share));
+            }
+            return out;
+        })
         .def("think", &World::think)
         .def("apply_actions", &World::apply_actions)
         // Observation buffers: read-only views [max_agents, E, F], [max_agents, E].
@@ -302,6 +326,12 @@ NB_MODULE(_core, m) {
     AGENT_VIEW(harvest_request);
     AGENT_VIEW(recv_energy);
     AGENT_VIEW(recv_share);
+    AGENT_VIEW(repro_mode);
+    AGENT_VIEW(offer_to);
+    AGENT_VIEW(offer_expiry);
+    AGENT_VIEW(parent_a);
+    AGENT_VIEW(parent_b);
+    AGENT_VIEW(child_mem);
 #undef SITE_VIEW
 #undef AGENT_VIEW
 }
