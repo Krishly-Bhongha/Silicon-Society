@@ -1,7 +1,7 @@
 # Design status
 
 Source of truth for decisions. Full reasoning: `IMPLEMENTATION_HANDOFF.md` (section numbers below refer to it).
-Update this file whenever a decision changes. Last updated: 2026-12-22.
+Update this file whenever a decision changes. Last updated: 2026-12-27.
 
 ## Confirmed
 - Agents pay the analytic FLOP count of everything their brain does; counted, not timed (4.1).
@@ -114,13 +114,36 @@ Update this file whenever a decision changes. Last updated: 2026-12-22.
   - **Live replay check:** 1,000 ticks of `configs/stage1.yaml` on live sensors (CUDA, one seed), then replayed from its trace: same final state hash (stage 1 criterion 4, at this length; power inflow never changed during it). At the end 113 alive, 0.35 of compute owned, 18 of 50 founder lines, mean generation 17.6.
   - **Learning is almost absent at these settings:** that run applied 3 PPO updates in 1,000 ticks across ~100 agents. Lives are short (median age under 100 ticks) and a chunk needs 128 decisions. Agrees with finding 5; matters for Step 12.
   - **Checkpoint size:** 151 MB at 113 agents (brains with optimizer 95, unfinished rollouts 61, world 1.3). Hence every 10,000 ticks, and run directories belong outside OneDrive. A 5 GB brain population would need checkpoints of that order.
-- **Stage 1 experiment (step 12, machinery built 2026-12-27; plan proposed, main runs NOT started):** plan and verdict rules in `docs/stage1_plan.md`: 2 conditions x 8 seeds x 30,000 ticks, one live run whose trace drives the rest, skill assays in unseen networks, exact paired tests over runs.
+- **Stage 1 experiment (step 12, built and run 2026-12-27; results below):** plan and verdict rules in `docs/stage1_plan.md`: 2 conditions x 8 seeds x 30,000 ticks, one live run whose trace drives the rest, skill assays in unseen networks, exact paired tests over runs.
   - **Budding only:** follows the handoff (section 10). The chance to flip the reproduction mode is now a run setting (default 1%), 0 in stage 1, because mutation had brought pairing back (3% of agents at tick 1,000).
   - **Founder placement fixed:** brain types were dealt out in turn over 12 power hosts, so each type always started on the same hosts. Now shuffled.
   - **Finding 6, evolved brains survive longer (pilots, not the experiment):** at tick 5,000, brains lived 1,927-2,323 ticks (cut off at 3,000) in an unseen network against 1,185 for founders and 1,270-1,424 for random actions (3 worlds, default price). The scripted forager never died.
   - **Finding 7, brains shrink at every price tried (pilots, 2-4 worlds each):** hidden size falls from about 150 to 70 (the minimum is 64) at the default price, with compute energy 8x cheaper, and with hardware 8x more efficient (more slowly). Likely reason: this steady world rewards nothing a larger brain can do. Energy 4x dearer: one of two worlds died out. Relevant to open question 7.
   - **Finding 8, mutation strength evolves down:** weights grow with relative mutation noise (expected x1.04 per generation), but growth stopped near x5 by tick 6,000, because long lineages carry a mutation scale of about 0.1 instead of the initial 0.3.
   - **Speed:** four worlds on the GPU reach about 140 ticks/s in total (about 18,000 agent-steps/s at ~130 agents each), below the 50,000 target. Worlds sharing the card must share its memory: three efficient worlds with 2 GB of learning graphs each filled the 8 GB and ran at 2 ticks/s. `graph_memory_gb` is now a run setting (0.8 in stage 1); it never changes results (tested).
+- **Stage 1 results (2026-12-27, commit 00e6c96, 16 worlds + 1 repeat, all reached tick 30,000):** judged by the rules in `docs/stage1_plan.md`, which were fixed before the runs. p: exact one-sided paired test over runs; 0.0039 is the smallest value 8 runs can give.
+
+  | Rule | Verdict | Measured | Predicted |
+  | --- | --- | --- | --- |
+  | 1. 50,000 agent-steps/s in total | missed | about 20,000 with two worlds at a time (12,353 per world on average) | miss |
+  | 2. Survival improves | PASS | evolved brains outlive founders, random actions and drift in both conditions (six tests, p = 0.0039 each) | pass |
+  | 3. Brains follow the price | PASS | hidden size 93 against 69, depth 0.89 against 0.30 (efficient against normal; larger in all 8 pairs, p = 0.0039 each) | fail |
+  | 4. Replay | PASS | same final state hash, 77f5f5015285877a | pass |
+
+  | Mean lifetime in unseen networks (at most 6,000 ticks) | founders | drift | random | evolved | forager |
+  | --- | --- | --- | --- | --- | --- |
+  | efficient | 1,611 | 1,303 | 1,610 | 4,049 | 6,000 |
+  | normal | 1,275 | 1,219 | 1,563 | 4,189 | 6,000 |
+
+  - **What rule 3 does and does not show:** larger brains persist when they cost less. It does not show that they are useful: brains shrank from about 155 in both conditions, and the efficient world's brains did not live longer. The size gap ranges from 4 to 45 between pairs. One world (efficient, seed 1, depth 2.2) lifts the depth gap to 0.59; without its pair it is 0.38. This corrects finding 7, whose pilots were too short and too few to see the difference.
+  - **Limits:** evolution and lifetime learning are mixed, because children inherit weights their parent has trained (a run with learning off would separate them). The laptop stayed plugged in, so inflow never varied; only heat shedding moved (0.89 to 0.97). Two normal worlds had only 31 and 17 brains left to test, against 48 founders, which may flatter them; they still beat random actions in groups of the same size.
+  - **Exploratory, not covered by the rules:**
+    - Skill levels off: tick 10,000: 3,779 efficient and 3,523 normal; tick 20,000: 4,050 and 4,099; tick 30,000: 4,049 and 4,189.
+    - Harvest grew to 80-90% of choices and Give fell to 1% or less (four healthy worlds checked).
+    - **Share collapse is not solved:** normal seeds 1 and 6 shrank to 31 and 17 agents with energy to spare (78-87% of inflow spilled) while 95-97% of compute lay unclaimed as salvage. Longer runs could lose such worlds. The other normal worlds ended with 211-292 agents.
+    - Weights grew by x3.7 to x12.3 (median about x5.4), so growth does not always stop near x5 (finding 8).
+    - Two efficient worlds at once slow each other: the repeat took 22 minutes against 9 alone. GPU memory was full at some checkpoints, the likely cause.
+  - **Proposed next (not decided):** the same experiment with learning off; then share collapse and power that changes over time (open question 7).
 - **Baselines (step 7):** `silsoc/analysis/baselines.py` RandomPolicy and ForagerPolicy, for comparison only, never agent behaviour. Measured over 5 seeds at tick 3000 (50 agents): random 3.6 alive, forager 48.8 alive. **Finding:** the current world is generous enough that a three-line rule survives indefinitely (inflow ~3x forager drain). Expected at this stage (world starts generous, reproduction fills capacity), but learned agents must be compared against the forager, not only random.
 
 - **Problem 3 measured (2026-12-22):** foragers paying real brain costs still survive (H512 depth 3: 34/50 at tick 3000), and 65% of inflow is wasted at full power hosts; at a quarter of the inflow 45/50 survive. Cause: energy is abundant and static, not free thinking. Cutting inflow is not a fix.
