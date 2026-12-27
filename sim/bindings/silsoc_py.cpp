@@ -121,6 +121,14 @@ NB_MODULE(_core, m) {
     m.def("compute_drain", &compute_drain, nb::arg("params"), nb::arg("temperature"),
           nb::arg("e_full"), nb::arg("wear"), nb::arg("e_held"), nb::arg("e_compute_used"));
 
+    nb::class_<ConflictParams>(m, "ConflictParams")
+        .def(nb::init<>())
+        .def_rw("enabled", &ConflictParams::enabled)
+        .def_rw("toughness", &ConflictParams::toughness)
+        .def_rw("take_max", &ConflictParams::take_max)
+        .def_rw("attack_wear", &ConflictParams::attack_wear)
+        .def_rw("guard_ticks", &ConflictParams::guard_ticks);
+
     nb::class_<WorldParams>(m, "WorldParams")
         .def(nb::init<>())
         .def_rw("max_agents", &WorldParams::max_agents)
@@ -130,6 +138,7 @@ NB_MODULE(_core, m) {
         .def_rw("offer_ticks", &WorldParams::offer_ticks)
         .def_rw("min_child_energy", &WorldParams::min_child_energy)
         .def_rw("min_child_think", &WorldParams::min_child_think)
+        .def_rw("conflict", &WorldParams::conflict)
         .def_rw("graph", &WorldParams::graph)
         .def_rw("n_power_sites", &WorldParams::n_power_sites)
         .def_rw("inflow_total", &WorldParams::inflow_total)
@@ -170,6 +179,13 @@ NB_MODULE(_core, m) {
         .def_ro("born_energy", &EnergyLedger::born_energy)
         .def_ro("born_share", &EnergyLedger::born_share)
         .def_ro("failed_births", &EnergyLedger::failed_births)
+        .def_ro("taken_energy", &EnergyLedger::taken_energy)
+        .def_ro("damage", &EnergyLedger::damage)
+        .def_ro("conflict_flops", &EnergyLedger::conflict_flops)
+        .def_ro("takes", &EnergyLedger::takes)
+        .def_ro("attacks", &EnergyLedger::attacks)
+        .def_ro("guards", &EnergyLedger::guards)
+        .def_ro("escaped", &EnergyLedger::escaped)
         .def_ro("actions", &EnergyLedger::actions)
         .def_ro("invalid_actions", &EnergyLedger::invalid_actions);
 
@@ -186,11 +202,15 @@ NB_MODULE(_core, m) {
         LAYOUT(kSelfRecvShare);
         LAYOUT(kSelfReproMode);
         LAYOUT(kSelfOfferOpen);
+        LAYOUT(kSelfConflict); LAYOUT(kSelfDamage); LAYOUT(kSelfStolen); LAYOUT(kSelfGuard);
+        LAYOUT(kSelfKin0); LAYOUT(kKinDims);
         LAYOUT(kHostIsPower); LAYOUT(kHostEnergy); LAYOUT(kHostCap); LAYOUT(kHostInflow);
         LAYOUT(kHostTemp); LAYOUT(kHostSalvage); LAYOUT(kHostCrowd); LAYOUT(kHostTravel);
         LAYOUT(kAgentAge); LAYOUT(kAgentWear); LAYOUT(kAgentMigrating); LAYOUT(kAgentGaveEnergy);
         LAYOUT(kAgentGaveShare);
         LAYOUT(kAgentOffersMe);
+        LAYOUT(kAgentTookEnergy); LAYOUT(kAgentHurtMe); LAYOUT(kAgentGuarding); LAYOUT(kAgentKin0);
+        LAYOUT(kDamageNorm);
         LAYOUT(kShareNorm); LAYOUT(kAgeNorm); LAYOUT(kDrainNorm); LAYOUT(kGiftNorm);
         LAYOUT(kHostEnergyNorm); LAYOUT(kQtyBins);
 #undef LAYOUT
@@ -203,6 +223,9 @@ NB_MODULE(_core, m) {
             .value("Maintain", L::Verb::Maintain)
             .value("Reclaim", L::Verb::Reclaim)
             .value("Reproduce", L::Verb::Reproduce)
+            .value("Take", L::Verb::Take)
+            .value("Attack", L::Verb::Attack)
+            .value("Guard", L::Verb::Guard)
             .value("Count", L::Verb::Count);
         nb::enum_<L::Item>(lm, "Item")
             .value("Energy", L::Item::Energy)
@@ -234,6 +257,14 @@ NB_MODULE(_core, m) {
         .def("request_reclaim", &World::request_reclaim, nb::arg("agent"), nb::arg("share"))
         .def("set_decision_cost", &World::set_decision_cost, nb::arg("agent"), nb::arg("flops"))
         .def("set_repro_mode", &World::set_repro_mode, nb::arg("agent"), nb::arg("mode"))
+        .def("set_kin_tag",
+             [](World& w, int agent, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> tag) {
+                 if (tag.shape(0) != static_cast<std::size_t>(silsoc::layout::kKinDims)) {
+                     throw std::invalid_argument("set_kin_tag: wrong length");
+                 }
+                 w.set_kin_tag(agent, tag.data());
+             },
+             nb::arg("agent"), nb::arg("tag"))
         .def("set_child_mem", &World::set_child_mem, nb::arg("agent"), nb::arg("bytes"))
         .def_prop_rw("memory_free", &World::memory_free, &World::set_memory_free)
         // Births resolved in the last tick: list of (child, parent_a, parent_b, energy, share);
@@ -332,6 +363,11 @@ NB_MODULE(_core, m) {
     AGENT_VIEW(parent_a);
     AGENT_VIEW(parent_b);
     AGENT_VIEW(child_mem);
+    AGENT_VIEW(guard_flops);
+    AGENT_VIEW(guard_until);
+    AGENT_VIEW(recv_damage);
+    AGENT_VIEW(stolen);
+    AGENT_VIEW(kin_tag);
 #undef SITE_VIEW
 #undef AGENT_VIEW
 }

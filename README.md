@@ -46,7 +46,7 @@ python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per 
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
 | `silsoc/analysis/baselines.py` | Null-model policies (random, scripted forager), comparison only |
 | `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
-| `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate, mutation scale, reproduction mode; lineage ids |
+| `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate, mutation scale, reproduction mode, kin tag; lineage ids |
 | `silsoc/evolution/` | Inheritance with mutation (Lamarckian weights, brain resizing per gate), lineage and diversity measures |
 | `silsoc/learning/` | Per-agent recurrent PPO, rollouts per decision, budget gate paying updates from shares, `Learner` loop |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
@@ -59,7 +59,7 @@ world.think()          # agents spend compute on pending decisions (slow thinkin
                        # agents starting a decision get a fresh observation snapshot
 ...policy...           # decided agents' actions are written into the action buffers
 world.apply_actions()  # one call applies all of them
-world.tick(env)        # physics: harvests/gifts/reclaims/births resolved simultaneously,
+world.tick(env)        # physics: harvests/gifts/reclaims/strikes/births resolved simultaneously,
                        # drain, wear, death, migration, inflow, heat
 ```
 

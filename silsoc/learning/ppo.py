@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
-from silsoc.brains.batched import action_logp, forward_sequence, pair_mode_of
+from silsoc.brains.batched import action_logp, conflict_of, forward_sequence, pair_mode_of
 from silsoc.brains.flops import BrainSpec
 
 
@@ -72,6 +72,7 @@ def ppo_update(spec: BrainSpec, P: dict[str, torch.Tensor], adam_m: dict[str, to
     acts_flat = {k: batch[k].reshape(-1).long() for k in ("verb", "target", "item", "qty")}
     mask_flat = mask.reshape(n * T, -1)
     pair_flat = pair_mode_of(batch["obs"]).reshape(n * T)
+    conflict_flat = conflict_of(batch["obs"]).reshape(n * T)
     done = batch.get("done")
     if batch["hs"].shape[1] != npc:
         raise ValueError("batch['hs'] must hold one stored state per piece")
@@ -89,7 +90,7 @@ def ppo_update(spec: BrainSpec, P: dict[str, torch.Tensor], adam_m: dict[str, to
         # the npc pieces of each agent run as rows sharing that agent's weights
         o, _ = forward_sequence(spec, W, batch["obs"], mask, batch["hs"], done)
         flat = {k: x.reshape(n * T, *x.shape[2:]) for k, x in o.items()}
-        lp, ent = action_logp(flat, mask_flat, acts_flat, pair_flat)
+        lp, ent = action_logp(flat, mask_flat, acts_flat, pair_flat, conflict_flat)
         lp, ent = lp.reshape(n, -1), ent.reshape(n, -1)
         ratio = torch.exp(lp - batch["logp"])
         pg = -torch.minimum(ratio * adv, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * adv).mean(1)

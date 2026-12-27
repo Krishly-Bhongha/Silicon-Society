@@ -154,7 +154,9 @@ def forward_sequence(spec: BrainSpec, P: dict[str, torch.Tensor], obs: torch.Ten
 
 V = L.Verb
 _USES_QTY = {int(V.Harvest.value), int(V.Give.value), int(V.Maintain.value), int(V.Reclaim.value),
-             int(V.Reproduce.value)}
+             int(V.Reproduce.value), int(V.Take.value), int(V.Attack.value), int(V.Guard.value)}
+_STRIKES = (int(V.Take.value), int(V.Attack.value))      # aimed at an agent row
+_HOSTILE0 = int(V.Take.value)                            # hostile verbs are the last ones
 
 
 def pair_mode_of(obs: torch.Tensor) -> torch.Tensor:
@@ -162,15 +164,35 @@ def pair_mode_of(obs: torch.Tensor) -> torch.Tensor:
     return obs[..., L.kSelf, L.kSelfReproMode] > 0.5
 
 
+def conflict_of(obs: torch.Tensor) -> torch.Tensor:
+    """Whether the agent's world has hostile verbs (the condition), from its self row."""
+    return obs[..., L.kSelf, L.kSelfConflict] > 0.5
+
+
+def _verb_logp(logits: torch.Tensor, conflict: torch.Tensor | None):
+    """(log-probs, entropy) over verbs. In a world without conflict the hostile verbs do
+    not exist: probability 0, no gradient. None: no masking."""
+    ok = torch.ones_like(logits, dtype=torch.bool)
+    if conflict is not None:
+        rows = torch.arange(logits.shape[1], device=logits.device)
+        ok = (rows < _HOSTILE0)[None, :] | conflict[:, None]
+    lp = torch.log_softmax(logits.masked_fill(~ok, float("-inf")), dim=1)
+    finite = lp.masked_fill(~ok, 0.0)      # keeps 0 * -inf out of the gradient
+    return lp, -(finite.exp() * ok * finite).sum(1)
+
+
 def target_rows_for(verb: torch.Tensor, mask: torch.Tensor, pair: torch.Tensor | None = None) -> torch.Tensor:
     """Rows a verb may point at: Move -> neighbour hosts, Give -> co-located agents,
-    Reproduce -> co-located agents only for pairing-mode agents (budding has no target)."""
+    Take, Attack -> co-located agents, Reproduce -> co-located agents only for
+    pairing-mode agents (budding has no target)."""
     E = mask.shape[1]
     rows = torch.arange(E, device=mask.device)
     nbr = (rows >= L.kNbr0) & (rows < L.kNbr0 + L.kMaxNbr)
     agt = (rows >= L.kAgent0) & (rows < L.kAgent0 + L.kMaxAgents)
     is_move = (verb == int(V.Move.value))[:, None]
     is_give = (verb == int(V.Give.value))[:, None]
+    for v in _STRIKES:
+        is_give = is_give | (verb == v)[:, None]
     if pair is not None:
         is_give = is_give | ((verb == int(V.Reproduce.value)) & pair)[:, None]
     return mask & ((is_move & nbr) | (is_give & agt))
@@ -184,13 +206,13 @@ def _masked_logp(logits: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
 
 
 def action_logp(o: dict[str, torch.Tensor], mask: torch.Tensor, acts: dict[str, torch.Tensor],
-                pair: torch.Tensor | None = None):
+                pair: torch.Tensor | None = None, conflict: torch.Tensor | None = None):
     """Log-probability of given factored actions under the brain's outputs (torch, for
     PPO's re-evaluation in step 9). Only the parts an action uses contribute: target
     for Move/Give (when a valid row exists), item for Give, qty for verbs with an amount.
     Returns (log-prob, verb entropy)."""
     verb = acts["verb"]
-    lp_verb = torch.log_softmax(o["verb"], dim=1)
+    lp_verb, entropy = _verb_logp(o["verb"], conflict)
     allowed = target_rows_for(verb, mask, pair)
     lp_tgt = _masked_logp(o["target"], allowed)
     lp_item = torch.log_softmax(o["item"], dim=1)
@@ -211,7 +233,6 @@ def action_logp(o: dict[str, torch.Tensor], mask: torch.Tensor, acts: dict[str, 
             + torch.where(allowed.any(dim=1), pick(lp_tgt, acts["target"]), zero)
             + torch.where(is_give, pick(lp_item, acts["item"]), zero)
             + torch.where(uses_qty, pick(lp_qty, acts["qty"]), zero))
-    entropy = -(lp_verb.exp() * lp_verb).sum(1)
     return logp, entropy
 
 
@@ -252,17 +273,20 @@ _QTY_VERBS = np.array(sorted(_USES_QTY))
 
 
 def sample_actions_np(packed: np.ndarray, mask: np.ndarray, rng: np.random.Generator,
-                      pair: np.ndarray | None = None):
+                      pair: np.ndarray | None = None, conflict: np.ndarray | None = None):
     """Sample factored actions on the CPU from packed logits [k, PACKED_WIDTH].
     Gumbel-max sampling: argmax(logits + Gumbel noise) draws exactly from softmax(logits).
     Returns (actions dict of int arrays, log-prob, verb entropy, value); log-probs
     follow the same rules as action_logp (tested to agree)."""
     x = packed.astype(np.float64)
-    lv = _np_log_softmax(x[:, PACKED["verb"]])
+    vl = x[:, PACKED["verb"]].copy()
+    if conflict is not None:   # hostile verbs do not exist in a world without conflict
+        vl[~conflict, _HOSTILE0:] = -np.inf
+    lv = _np_log_softmax(vl)
     verb = _gumbel_argmax(lv, rng)
 
     is_move = (verb == int(V.Move.value))[:, None]
-    is_give_col = (verb == int(V.Give.value))[:, None]
+    is_give_col = ((verb == int(V.Give.value)) | np.isin(verb, _STRIKES))[:, None]
     if pair is not None:
         is_give_col = is_give_col | ((verb == int(V.Reproduce.value)) & pair)[:, None]
     allowed = mask.astype(bool) & ((is_move & _NBR_ROWS) | (is_give_col & _AGT_ROWS))
@@ -282,7 +306,7 @@ def sample_actions_np(packed: np.ndarray, mask: np.ndarray, rng: np.random.Gener
     uses_qty = np.isin(verb, _QTY_VERBS)
     logp = (lv[k, verb] + np.where(has, lt[k, target], 0.0)
             + np.where(is_give, li[k, item], 0.0) + np.where(uses_qty, lq[k, qty], 0.0))
-    entropy = -(np.exp(lv) * lv).sum(axis=1)
+    entropy = -(np.exp(lv) * np.where(np.isfinite(lv), lv, 0.0)).sum(axis=1)
     acts = {"verb": verb, "target": target, "item": item, "qty": qty}
     return acts, logp.astype(np.float32), entropy.astype(np.float32), x[:, PACKED["value"]].astype(np.float32)
 

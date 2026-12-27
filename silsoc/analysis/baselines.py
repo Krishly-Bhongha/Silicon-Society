@@ -23,6 +23,7 @@ from silsoc import _core
 L = _core.obs_layout
 V = L.Verb
 _N_VERBS = int(V.Count.value)
+_N_PEACEFUL = int(V.Take.value)   # the hostile verbs come last
 
 
 def _pick_rows(rng: np.random.Generator, mask_rows: np.ndarray, score: np.ndarray | None = None):
@@ -41,7 +42,7 @@ class RandomPolicy:
     def __call__(self, env, idx: np.ndarray) -> None:
         n = len(idx)
         rng = self.rng
-        verb = rng.integers(0, _N_VERBS, size=n)
+        verb = rng.integers(0, _N_VERBS if env.world.params.conflict.enabled else _N_PEACEFUL, size=n)
         mask = np.asarray(env.mask)[idx]
         nbr, _ = _pick_rows(rng, mask[:, L.kNbr0:L.kNbr0 + L.kMaxNbr])
         agt, _ = _pick_rows(rng, mask[:, L.kAgent0:L.kAgent0 + L.kMaxAgents])

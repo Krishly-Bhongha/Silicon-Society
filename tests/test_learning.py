@@ -8,7 +8,7 @@ from torch.utils.flop_counter import FlopCounterMode
 from silsoc import _core
 from silsoc.brains import BrainPool, BrainSpec, decision_flops
 from silsoc.brains.batched import (BrainBucket, forward, forward_sequence, init_params,
-                                   pack_outputs, pair_mode_of, sample_actions_np)
+                                   conflict_of, pack_outputs, pair_mode_of, sample_actions_np)
 from silsoc.brains.flops import train_matmul_flops, update_flops
 from silsoc.env import SiliconEnv
 from silsoc.genome import GEN0_REWARD, Genome, REWARD_SIGNALS
@@ -127,7 +127,7 @@ def synthetic_batch(spec, P, n, T, seed, reward_fn):
     flat = {k: v.reshape(n * T, *v.shape[2:]) for k, v in o.items()}
     acts, logp, _, value = sample_actions_np(pack_outputs(flat).numpy(), mask.reshape(n * T, E).numpy(),
                                              np.random.default_rng(seed),
-                                             pair_mode_of(obs).reshape(n * T).numpy())
+                                             pair_mode_of(obs).reshape(n * T).numpy(), conflict_of(obs).reshape(n * T).numpy())
     b = {k: torch.from_numpy(v.reshape(n, T)) for k, v in acts.items()}
     b.update(obs=obs, mask=mask.to(torch.uint8),
              logp=torch.from_numpy(logp.reshape(n, T)), value=torch.from_numpy(value.reshape(n, T)),
@@ -157,22 +157,22 @@ def test_each_agents_update_is_independent_of_the_batch():
 
 def test_ppo_learns_a_bandit():
     # Reward 1 for choosing Harvest, else 0. A working PPO must make Harvest likely.
-    spec, n, T = BrainSpec(64, 0), 4, 32
+    spec, n, T = BrainSpec(64, 0), 8, 32
     cfg = PPOConfig(steps=T, epochs=4, ent_coef=0.0, piece=T)
-    P = stacked(spec, [11, 12, 13, 14])
+    P = stacked(spec, list(range(11, 11 + n)))
     m, v, t, lr = adam_zeros(P, n, 1e-3)   # 3e-3 learns faster but single agents collapse
     reward = lambda a: (a["verb"] == int(V.Harvest.value)).astype(float)  # noqa: E731
     fracs = []
-    for it in range(60):
+    for it in range(50):
         batch = synthetic_batch(spec, P, n, T, it, reward)
-        fracs.append(batch["rew"].mean().item())
+        fracs.append(batch["rew"].reshape(n, T).mean(1).numpy())
         out = ppo_update(spec, P, m, v, t, lr, batch, cfg)
         P, m, v, t = out["P"], out["adam_m"], out["adam_v"], out["adam_t"]
         if it == 0:   # epoch-0 ratios start at 1: stored log-probs agree with re-evaluation
             assert out["approx_kl"].abs().max().item() < 0.05
-    # Judged on the last 10 iterations: 128 samples per iteration are noisy, and with all
-    # rewards ~1 per-agent advantage normalisation lets single agents wobble (measured).
-    assert fracs[0] < 0.3 and np.mean(fracs[-10:]) > 0.75
+    # The median brain, averaged over the last 10 iterations: with all rewards ~1, per-agent
+    # advantage normalisation lets single brains collapse and recover (measured).
+    assert np.mean(fracs[0]) < 0.3 and np.median(np.mean(fracs[-10:], axis=0)) > 0.8
 
 
 # ---- rollouts ------------------------------------------------------------------------------

@@ -13,6 +13,8 @@ Mutation (all probabilities and scales proposed, DESIGN_STATUS step 10a):
   brain size       5%: one size up or down; weights cropped/padded, not re-initialised
   thinking depth   5%: +-1 (weights fit unchanged: depth reuses the same GRU)
   repro mode       1%: flips
+  kin tag          + N(0, 0.05)  (from the parent whose weights the child carries;
+                   founders' tags are N(0, 1), so lines stay recognisable for ~100s of births)
 
 All randomness comes from one NumPy generator: deterministic given the seed.
 """
@@ -33,6 +35,7 @@ P_DEPTH = 0.05
 P_MODE = 0.01
 SIGMA_LOG = 0.1
 SIGMA_REWARD = 0.02
+SIGMA_KIN = 0.05
 
 # Axis meaning of every parameter, for cropping/padding when the brain size changes.
 # F: observation features (fixed), d: embedding, H: hidden, G: the 3 GRU gates x H, K: heads.
@@ -70,6 +73,10 @@ def child_genome(parents: list[Genome], rng: np.random.Generator) -> Genome:
     if rng.random() < P_MODE:
         g = dataclasses.replace(g, repro_mode=1 - g.repro_mode)
     return g
+
+
+def child_kin_tag(tag: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    return (tag + rng.normal(0.0, SIGMA_KIN, size=tag.shape)).astype(np.float32)
 
 
 def _resize(name: str, t: torch.Tensor, old: BrainSpec, new: BrainSpec, fresh: torch.Tensor) -> torch.Tensor:

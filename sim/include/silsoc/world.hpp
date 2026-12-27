@@ -35,6 +35,20 @@
 
 namespace silsoc {
 
+// Conflict (step 10b, values proposed). Off by default: the comparison condition.
+// Every hostile act is decided by compute. An attacker commits p FLOPs of this tick's
+// spare allocation; against a victim whose guard holds g FLOPs it succeeds to the degree
+//   s = p / (p + g + toughness)          (deterministic, no dice)
+// Both sides pay for their compute (energy, which becomes heat) whatever the outcome.
+struct ConflictParams {
+    bool enabled = false;
+    double toughness = 1.0e6;   // FLOPs: resistance of an unguarded body (~1/5 of an average
+                                // agent's allocation per tick)
+    double take_max = 100.0;    // energy one Take moves at s = 1
+    double attack_wear = 0.1;   // reversible wear one Attack adds at s = 1 (repair: 100 energy)
+    int guard_ticks = 10;       // a guard is paid once and holds this many ticks
+};
+
 struct WorldParams {
     GraphParams graph;
     int n_power_sites = 12;
@@ -67,6 +81,7 @@ struct WorldParams {
     double min_child_energy = 100.0;
     double min_child_think = 1.0;
     int offer_ticks = 10;
+    ConflictParams conflict;
 };
 
 // Per-tick inputs from outside the simulation (live sensors or a replayed trace, step 6).
@@ -119,6 +134,14 @@ struct Agents {
     // Memory a child of this agent would need (bytes; set by the brain pool from the
     // genome, conservatively one brain size up). Births draw it from memory_free.
     std::vector<double> child_mem;
+    // Conflict (step 10b).
+    std::vector<double> guard_flops;        // strength of the current guard
+    std::vector<std::int64_t> guard_until;  // last tick it holds (-1: none)
+    std::vector<double> recv_damage;        // wear damage received in the last tick
+    std::vector<double> stolen;             // energy taken from me in the last tick
+    // Visible heritable marker, [max_agents][kKinDims]. No rule of the world reads it:
+    // whether to treat look-alikes differently is up to the brains.
+    std::vector<float> kin_tag;
 };
 
 // One resolved transfer between two agents (kept for one tick so the receiver's
@@ -128,6 +151,17 @@ struct Gift {
     int to = -1;
     double energy = 0;
     double share = 0;
+};
+
+// A Take or Attack: queued with the compute committed, resolved in tick(), then kept one
+// tick so the victim can see who did it.
+struct Strike {
+    int from = -1;
+    int to = -1;
+    bool attack = false;   // false: Take
+    double flops = 0;      // compute committed
+    double energy = 0;     // energy taken
+    double damage = 0;     // wear added
 };
 
 // A birth request (queued by apply_actions, resolved in tick()) and a resolved birth.
@@ -159,6 +193,13 @@ struct EnergyLedger {
     double birth_cost = 0;        // energy spent building children's bodies (part of `drained`)
     double born_energy = 0;       // energy moved from parents to children
     double born_share = 0;        // share moved from parents to children
+    double taken_energy = 0;      // energy moved between agents by Take
+    double damage = 0;            // wear added by Attack
+    double conflict_flops = 0;    // compute committed to Take, Attack and Guard (part of `flops`)
+    std::int64_t takes = 0;       // strikes that landed on a present victim
+    std::int64_t attacks = 0;
+    std::int64_t guards = 0;
+    std::int64_t escaped = 0;     // strikes whose victim was leaving or gone
     std::int64_t deaths = 0;
     std::int64_t births = 0;
     std::int64_t decisions = 0;   // decisions completed
@@ -200,7 +241,10 @@ public:
     void set_decision_cost(int agent, double flops);
     // Heritable reproduction mode (0 budding, 1 pairing), set from the genome.
     void set_repro_mode(int agent, int mode);
-    // Memory accounting for births (set by the brain pool): bytes a child of gent`n    // would need, and bytes still free in the world's memory budget. Each birth draws
+    // Visible kin tag (kKinDims values), set from the genome.
+    void set_kin_tag(int agent, const float* tag);
+    // Memory accounting for births (set by the brain pool): bytes a child of this agent
+    // would need, and bytes still free in the world's memory budget. Each birth draws
     // its child_mem from memory_free; a birth that would not fit fails.
     void set_child_mem(int agent, double bytes);
     void set_memory_free(double bytes) { memory_free_ = bytes; }
@@ -252,6 +296,10 @@ private:
     void maintain(int agent, double frac);
     bool do_reproduce(int agent, int target_row, double frac);
     void resolve_births();
+    bool do_strike(int agent, int target_row, bool attack, double frac);
+    bool do_guard(int agent, double frac);
+    bool guarding(int agent) const { return agents_.guard_until[agent] >= tick_; }
+    void resolve_strikes();
     int free_slot() const;
     void init_slot(int slot, int site, double energy, double share);
     void resolve_harvests();
@@ -284,6 +332,7 @@ private:
     std::vector<std::int32_t> act_verb_, act_target_, act_qty_, act_item_;
     std::vector<Gift> gifts_pending_;  // queued this tick, resolved in tick()
     std::vector<Gift> gifts_last_;     // resolved last tick (visible in observations)
+    std::vector<Strike> strikes_pending_, strikes_last_;
     std::vector<BirthRequest> births_pending_;
     double memory_free_ = 1e300;  // unlimited until a brain pool sets it
     std::vector<Birth> births_last_;

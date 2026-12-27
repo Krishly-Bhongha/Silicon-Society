@@ -62,6 +62,11 @@ void World::observe(int a, const std::vector<std::vector<int>>& at_site) {
         r[kSelfRecvShare] = f(agents_.recv_share[a] * kShareNorm);
         r[kSelfReproMode] = agents_.repro_mode[a] ? 1.0f : 0.0f;
         r[kSelfOfferOpen] = (agents_.offer_to[a] != 0 && agents_.offer_expiry[a] >= tick_) ? 1.0f : 0.0f;
+        r[kSelfConflict] = params_.conflict.enabled ? 1.0f : 0.0f;
+        r[kSelfDamage] = f(agents_.recv_damage[a] / kDamageNorm);
+        r[kSelfStolen] = f(agents_.stolen[a] / kGiftNorm);
+        r[kSelfGuard] = guarding(a) ? f(static_cast<double>(agents_.guard_until[a] - tick_ + 1) / 10.0) : 0.0f;
+        std::copy_n(&agents_.kin_tag[base * kKinDims], kKinDims, r + kSelfKin0);
     }
 
     // ---- hosts: the current one and up to 6 neighbours ----
@@ -122,6 +127,17 @@ void World::observe(int a, const std::vector<std::vector<int>>& at_site) {
         r[kAgentGaveEnergy] = f(ge / kGiftNorm);
         r[kAgentGaveShare] = f(gs * kShareNorm);
         r[kAgentOffersMe] = (agents_.offer_to[j] == agents_.id[a] && agents_.offer_expiry[j] >= tick_) ? 1.0f : 0.0f;
+        double te = 0, dm = 0;
+        for (const Strike& k : strikes_last_) {
+            if (k.from == j && k.to == a) {
+                te += k.energy;
+                dm += k.damage;
+            }
+        }
+        r[kAgentTookEnergy] = f(te / kGiftNorm);
+        r[kAgentHurtMe] = f(dm / kDamageNorm);
+        r[kAgentGuarding] = guarding(j) ? 1.0f : 0.0f;
+        std::copy_n(&agents_.kin_tag[static_cast<std::size_t>(j) * kKinDims], kKinDims, r + kAgentKin0);
     }
 }
 
@@ -176,6 +192,15 @@ void World::apply_one(int a) {
             break;
         case Verb::Reproduce:
             ok = do_reproduce(a, target, frac);
+            break;
+        case Verb::Take:
+            ok = do_strike(a, target, false, frac);
+            break;
+        case Verb::Attack:
+            ok = do_strike(a, target, true, frac);
+            break;
+        case Verb::Guard:
+            ok = do_guard(a, frac);
             break;
         default:
             ok = false;
@@ -240,6 +265,36 @@ bool World::do_reproduce(int a, int target_row, double frac) {
     agents_.offer_to[a] = agents_.id[j];
     agents_.offer_expiry[a] = tick_ + params_.offer_ticks;
     agents_.offer_frac[a] = frac;
+    return true;
+}
+
+bool World::do_strike(int a, int target_row, bool attack, double frac) {
+    if (!params_.conflict.enabled) return false;
+    const int i = target_row - kAgent0;
+    if (i < 0 || i >= kMaxAgents) return false;
+    const auto base = static_cast<std::size_t>(a);
+    const int j = obs_agent_slot_[base * kMaxAgents + i];
+    if (j < 0 || !agents_.alive[j] || agents_.id[j] != obs_ids_[base * kEntities + target_row] ||
+        agents_.site[j] != agents_.site[a]) {
+        return false;
+    }
+    // Whether the victim is leaving is judged in resolve_strikes(), when everybody has
+    // acted: checking here would let slot order decide who gets away.
+    const double p = use_compute(a, frac * (allocation_flops(a) - agents_.flops_used[a]));
+    if (p <= 0) return false;  // no spare compute: nothing to strike with
+    cur_.conflict_flops += p;
+    strikes_pending_.push_back({a, j, attack, p, 0.0, 0.0});
+    return true;
+}
+
+bool World::do_guard(int a, double frac) {
+    if (!params_.conflict.enabled) return false;
+    const double g = use_compute(a, frac * (allocation_flops(a) - agents_.flops_used[a]));
+    if (g <= 0) return false;
+    cur_.conflict_flops += g;
+    ++cur_.guards;
+    agents_.guard_flops[a] = g;  // replaces any earlier guard
+    agents_.guard_until[a] = tick_ + params_.conflict.guard_ticks - 1;
     return true;
 }
 
@@ -314,6 +369,52 @@ void World::resolve_gifts() {
     gifts_pending_.clear();
 }
 
+void World::resolve_strikes() {
+    // All strikes of a tick land at once: sizes come from a snapshot of every store, so
+    // slot order never matters (two agents may even rob each other). When several thieves
+    // want more than a victim holds, they share it in proportion.
+    std::fill(agents_.recv_damage.begin(), agents_.recv_damage.end(), 0.0);
+    std::fill(agents_.stolen.begin(), agents_.stolen.end(), 0.0);
+    strikes_last_.clear();
+    if (strikes_pending_.empty()) return;
+    const ConflictParams& c = params_.conflict;
+    const std::vector<double> held = agents_.energy;
+    std::vector<double> wanted(params_.max_agents, 0.0);
+    for (Strike& k : strikes_pending_) {
+        if (!agents_.alive[k.from] || !agents_.alive[k.to] || agents_.dest[k.to] >= 0) {
+            ++cur_.escaped;  // started migrating this tick or earlier: the compute is wasted
+            continue;
+        }
+        const double g = guarding(k.to) ? agents_.guard_flops[k.to] : 0.0;
+        const double s = k.flops / (k.flops + g + c.toughness);
+        if (k.attack) {
+            k.damage = s * c.attack_wear;
+        } else {
+            const double space = std::max(0.0, params_.body.store_max - held[k.from]);
+            k.energy = std::min(s * c.take_max, space);
+            wanted[k.to] += k.energy;
+        }
+        strikes_last_.push_back(k);
+    }
+    for (Strike& k : strikes_last_) {
+        if (k.attack) {
+            agents_.wear_rev[k.to] += k.damage;
+            agents_.recv_damage[k.to] += k.damage;
+            cur_.damage += k.damage;
+            ++cur_.attacks;
+        } else {
+            if (wanted[k.to] > held[k.to]) k.energy *= held[k.to] / wanted[k.to];
+            k.energy = std::min(k.energy, agents_.energy[k.to]);  // rounding guard
+            agents_.energy[k.to] -= k.energy;
+            agents_.energy[k.from] += k.energy;
+            agents_.stolen[k.to] += k.energy;
+            cur_.taken_energy += k.energy;
+            ++cur_.takes;
+        }
+    }
+    strikes_pending_.clear();
+}
+
 void World::resolve_births() {
     // In queue order (agent slot order). Each parent takes part in at most one birth per
     // tick. A birth needs a free slot (population cap), parents alive, not migrating,
@@ -379,6 +480,8 @@ void World::resolve_births() {
         agents_.child_mem[slot] = agents_.child_mem[r.a];  // until the pool sets the child's own
         agents_.repro_mode[slot] = agents_.repro_mode[r.a];  // Python sets the inherited mode
         agents_.decision_cost[slot] = agents_.decision_cost[r.a];
+        std::copy_n(agents_.kin_tag.begin() + static_cast<std::size_t>(r.a) * kKinDims, kKinDims,
+                    agents_.kin_tag.begin() + static_cast<std::size_t>(slot) * kKinDims);
         used[slot] = 1;  // a newborn does not reproduce in its birth tick
         cur_.born_energy += e_total;
         cur_.born_share += sh_total;

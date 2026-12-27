@@ -51,6 +51,11 @@ World::World(const WorldParams& p)
     agents_.parent_a.assign(m, 0);
     agents_.parent_b.assign(m, 0);
     agents_.child_mem.assign(m, 0.0);
+    agents_.guard_flops.assign(m, 0.0);
+    agents_.guard_until.assign(m, -1);
+    agents_.recv_damage.assign(m, 0.0);
+    agents_.stolen.assign(m, 0.0);
+    agents_.kin_tag.assign(static_cast<std::size_t>(m) * layout::kKinDims, 0.0f);
 
     using namespace layout;
     obs_.assign(m * kEntities * kFeatures, 0.0f);
@@ -147,6 +152,12 @@ void World::init_slot(int slot, int site, double energy, double share) {
     agents_.parent_a[slot] = 0;
     agents_.parent_b[slot] = 0;
     agents_.child_mem[slot] = 0;
+    agents_.guard_flops[slot] = 0;
+    agents_.guard_until[slot] = -1;
+    agents_.recv_damage[slot] = 0;
+    agents_.stolen[slot] = 0;
+    std::fill_n(agents_.kin_tag.begin() + static_cast<std::size_t>(slot) * layout::kKinDims,
+                layout::kKinDims, 0.0f);
     clear_observation(slot);
 }
 
@@ -154,6 +165,12 @@ void World::set_repro_mode(int a, int mode) {
     if (a < 0 || a >= params_.max_agents) throw std::out_of_range("set_repro_mode: bad agent");
     if (mode != 0 && mode != 1) throw std::invalid_argument("set_repro_mode: mode must be 0 or 1");
     agents_.repro_mode[a] = static_cast<std::uint8_t>(mode);
+}
+
+void World::set_kin_tag(int a, const float* tag) {
+    if (a < 0 || a >= params_.max_agents) throw std::out_of_range("set_kin_tag: bad agent");
+    std::copy_n(tag, layout::kKinDims,
+                agents_.kin_tag.begin() + static_cast<std::size_t>(a) * layout::kKinDims);
 }
 
 void World::set_child_mem(int a, double bytes) {
@@ -354,10 +371,14 @@ double World::total_shares() const {
 
 void World::agents_physics() {
     const BodyParams& bp = params_.body;
+    // Snapshot: drains paid in this loop heat the host, and reading the live temperature
+    // would make later slots pay more than earlier ones (slot-order bias).
+    std::vector<double> temps(graph_.n_sites());
+    for (int s = 0; s < graph_.n_sites(); ++s) temps[s] = temperature(s);
     for (int a = 0; a < params_.max_agents; ++a) {
         if (!agents_.alive[a]) continue;
         const int s = agents_.site[a];
-        const double T = temperature(s);
+        const double T = temps[s];
         const double alloc = allocation_flops(a);
         const double flops = agents_.flops_used[a];
         const double frac = alloc > 0 ? flops / alloc : 0.0;
@@ -427,6 +448,7 @@ void World::tick(const Environment& env) {
     resolve_harvests();  // before gifts, so gift space accounts for harvested energy
     resolve_gifts();
     resolve_reclaims();
+    resolve_strikes();  // before births: a parent cannot dodge a theft by budding
     resolve_births();   // after transfers, before physics: children pay drain this tick
     agents_physics();   // uses this tick's temperatures, before shedding
     apply_inflow(env);
@@ -454,6 +476,13 @@ void World::tick(const Environment& env) {
     total_.born_energy += cur_.born_energy;
     total_.born_share += cur_.born_share;
     total_.failed_births += cur_.failed_births;
+    total_.taken_energy += cur_.taken_energy;
+    total_.damage += cur_.damage;
+    total_.conflict_flops += cur_.conflict_flops;
+    total_.takes += cur_.takes;
+    total_.attacks += cur_.attacks;
+    total_.guards += cur_.guards;
+    total_.escaped += cur_.escaped;
     total_.deaths += cur_.deaths;
     total_.births += cur_.births;
     total_.decisions += cur_.decisions;
@@ -501,6 +530,17 @@ std::uint64_t World::state_hash() const {
     f.vec(agents_.parent_a);
     f.vec(agents_.parent_b);
     f.vec(agents_.child_mem);
+    f.vec(agents_.guard_flops);
+    f.vec(agents_.guard_until);
+    f.vec(agents_.recv_damage);
+    f.vec(agents_.stolen);
+    f.vec(agents_.kin_tag);
+    for (const auto* list : {&strikes_pending_, &strikes_last_}) {
+        for (const Strike& s : *list) {
+            const std::uint8_t kind = s.attack ? 1 : 0;
+            f.pod(s.from); f.pod(s.to); f.pod(kind); f.pod(s.flops); f.pod(s.energy); f.pod(s.damage);
+        }
+    }
     f.pod(memory_free_);
     // field by field: struct padding bytes are indeterminate and must never be hashed
     for (const BirthRequest& r : births_pending_) {

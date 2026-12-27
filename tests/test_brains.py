@@ -207,9 +207,9 @@ def test_memory_budget_counts_brains_and_refuses_overflow():
     from silsoc.brains.pool import MemoryBudgetExceeded
     assert MEMORY_BUDGET_BYTES == 5_000_000_000
     assert memory_bytes(BrainSpec(512, 0)) == 16 * param_count(BrainSpec(512, 0))
-    # 500 agents of every size up to H256 fit; an all-H512 world fits ~323
+    # 500 agents of every size up to H256 fit; an all-H512 world fits ~322
     assert 500 * memory_bytes(BrainSpec(256, 3)) < MEMORY_BUDGET_BYTES
-    assert MEMORY_BUDGET_BYTES // memory_bytes(BrainSpec(512, 0)) == 323
+    assert MEMORY_BUDGET_BYTES // memory_bytes(BrainSpec(512, 0)) == 322
 
     p = _core.WorldParams()
     w = _core.World(p)

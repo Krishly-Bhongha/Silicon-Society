@@ -33,6 +33,7 @@ def gen0_reward() -> np.ndarray:
 # Weight noise per birth, relative to each tensor's RMS. 0.01 and 0.03 gave selection nothing
 # to act on; 0.3 was the best of those measured (DESIGN_STATUS, step 10a finding 5).
 GEN0_MUTATION_SCALE = 0.3
+KIN_DIMS = 4   # length of the visible kin tag (obs_layout.kKinDims)
 
 
 @dataclass
@@ -42,6 +43,10 @@ class Genome:
     learning_rate: float = GEN0_LEARNING_RATE                   # heritable (5.1)
     mutation_scale: float = GEN0_MUTATION_SCALE                 # heritable (5.1)
     repro_mode: int = 0                                         # 0 budding, 1 pairing (4.8)
+    # Visible marker, inherited with the WEIGHTS (from the same parent) and slowly mutating, so
+    # agents carrying related weights look alike. Nothing in the world acts on it; brains
+    # may. None: a founder, which gets a random tag from the pool.
+    kin_tag: np.ndarray | None = None
     # Lineage (gene's-eye bookkeeping, not heritable traits): set by the pool.
     genome_id: int = -1
     parents: tuple = ()          # genome ids of the parent(s); () for founders
@@ -52,6 +57,10 @@ class Genome:
         self.reward_w = np.asarray(self.reward_w, dtype=np.float64)
         if self.reward_w.shape != (N_SIGNALS,):
             raise ValueError(f"reward_w must have {N_SIGNALS} weights {REWARD_SIGNALS}")
+        if self.kin_tag is not None:
+            self.kin_tag = np.asarray(self.kin_tag, dtype=np.float32)
+            if self.kin_tag.shape != (KIN_DIMS,):
+                raise ValueError(f"kin_tag must have {KIN_DIMS} values")
         if not self.learning_rate > 0:
             raise ValueError("learning_rate must be positive")
         if not self.mutation_scale >= 0:

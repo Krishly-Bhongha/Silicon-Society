@@ -94,6 +94,11 @@ class BrainPool:
         if genome.genome_id < 0:   # a founder: its own line
             import dataclasses
             genome = dataclasses.replace(genome, genome_id=wid, founder=wid)
+        if genome.kin_tag is None:
+            import dataclasses
+            from silsoc.genome import KIN_DIMS
+            tag = np.random.default_rng([_mix(self.seed, 3), wid]).standard_normal(KIN_DIMS)
+            genome = dataclasses.replace(genome, kin_tag=tag)
         self.lineage.setdefault(wid, (genome.parents, genome.founder, genome.generation,
                                       int(self.world.tick_count)))
         if params is None:
@@ -110,6 +115,7 @@ class BrainPool:
         self.last_h[agent] = 0.0
         self.world.set_decision_cost(agent, float(decision_flops(spec)))
         self.world.set_repro_mode(agent, genome.repro_mode)
+        self.world.set_kin_tag(agent, genome.kin_tag)
         self.world.set_child_mem(agent, float(child_reserve(spec)))
         self.world.memory_free = float(self.memory_budget - self.memory_used)
 
@@ -162,7 +168,7 @@ class BrainPool:
         return self.genome_of[a], {k: t[r].detach().cpu() for k, t in b.P.items()}
 
     def _build_child(self, slot: int, built: dict):
-        from silsoc.evolution.inherit import child_genome, child_weights
+        from silsoc.evolution.inherit import child_genome, child_kin_tag, child_weights
         w = self.world
         pa, pb = int(w.agent_parent_a[slot]), int(w.agent_parent_b[slot])
         if pa == 0:
@@ -176,7 +182,7 @@ class BrainPool:
         import dataclasses
         g = dataclasses.replace(
             g, genome_id=int(w.agent_id[slot]), parents=tuple(x for x in (pa, pb) if x),
-            founder=genomes[k].founder, generation=1 + max(x.generation for x in genomes))
+            kin_tag=child_kin_tag(genomes[k].kin_tag, self.evo_rng), founder=genomes[k].founder, generation=1 + max(x.generation for x in genomes))
         return g, params
 
     def hidden(self, agent: int) -> torch.Tensor:
@@ -236,7 +242,8 @@ class BrainPool:
         masks = np.concatenate([mask[dec] for _, dec, mask, _ in jobs])
         from silsoc.brains.batched import L
         pair = obs_all[who, L.kSelf, L.kSelfReproMode] > 0.5   # pairing-mode deciders
-        acts, logp, ent, value = sample_actions_np(packed, masks, self.rng, pair)
+        conflict = obs_all[who, L.kSelf, L.kSelfConflict] > 0.5
+        acts, logp, ent, value = sample_actions_np(packed, masks, self.rng, pair, conflict)
         start = 0
         for r in rows:  # hidden states after this decision
             k, H = r.shape[0], r.shape[1] - PACKED_WIDTH

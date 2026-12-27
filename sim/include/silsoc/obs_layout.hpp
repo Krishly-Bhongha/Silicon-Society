@@ -30,6 +30,12 @@ inline constexpr int kSelfRecvEnergy = 11; // energy received by gifts last tick
 inline constexpr int kSelfRecvShare = 12;  // share received last tick * kShareNorm
 inline constexpr int kSelfReproMode = 13;  // own (heritable) reproduction mode: 0 budding, 1 pairing
 inline constexpr int kSelfOfferOpen = 14;  // 1 while my mating offer is open
+inline constexpr int kSelfConflict = 15;   // 1 in worlds where hostile verbs exist (condition ON)
+inline constexpr int kSelfDamage = 16;     // wear damage received last tick / kDamageNorm
+inline constexpr int kSelfStolen = 17;     // energy taken from me last tick / kGiftNorm
+inline constexpr int kSelfGuard = 18;      // ticks my guard still holds / 10
+inline constexpr int kSelfKin0 = 19;       // own kin tag: 19..22
+inline constexpr int kKinDims = 4;
 
 // host and neighbour rows
 inline constexpr int kHostIsPower = 4;
@@ -48,12 +54,17 @@ inline constexpr int kAgentMigrating = 6;
 inline constexpr int kAgentGaveEnergy = 7; // energy this agent gave ME last tick / kGiftNorm
 inline constexpr int kAgentGaveShare = 8;  // share this agent gave ME last tick * kShareNorm
 inline constexpr int kAgentOffersMe = 9;   // 1 if this agent has an open mating offer to ME
+inline constexpr int kAgentTookEnergy = 10; // energy this agent took from ME last tick / kGiftNorm
+inline constexpr int kAgentHurtMe = 11;     // wear damage this agent did to ME last tick / kDamageNorm
+inline constexpr int kAgentGuarding = 12;   // 1 while its guard holds
+inline constexpr int kAgentKin0 = 13;       // its visible, heritable kin tag: 13..16
 
 // normalisers (keep features roughly O(1))
 inline constexpr double kShareNorm = 50.0;      // average share 1/50 -> 1
 inline constexpr double kAgeNorm = 20000.0;
 inline constexpr double kDrainNorm = 5.0;
 inline constexpr double kGiftNorm = 100.0;
+inline constexpr double kDamageNorm = 0.1;
 inline constexpr double kHostEnergyNorm = 500.0;
 
 // ---- actions (factored heads) ----
@@ -68,7 +79,11 @@ enum class Verb : std::int32_t {
     // birth cost) and of my share. Pairing mode: target = agent row; opens a mating offer,
     // or accepts that agent's open offer to me (consent = both chose each other).
     Reproduce = 6,
-    Count = 7,
+    // Hostile verbs (step 10b): exist only when WorldParams::conflict.enabled.
+    Take = 7,      // target = agent row 8..15; commit qty fraction of spare compute to steal energy
+    Attack = 8,    // target = agent row 8..15; commit qty fraction of spare compute to add wear
+    Guard = 9,     // commit qty fraction of spare compute to resist both for a while
+    Count = 10,
 };
 enum class Item : std::int32_t { Energy = 0, Share = 1, Count = 2 };
 inline constexpr int kQtyBins = 4;

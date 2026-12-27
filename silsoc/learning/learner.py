@@ -8,17 +8,18 @@ Per tick:
   1. think()                      decisions completing this tick (C++)
   2. brains decide                BrainPool samples actions for the deciders
   3. rollouts record              one RL step per decision; full chunks become jobs
-  4. budget gate pays             leftover allocation -> pending updates (World.use_compute)
-  5. update round                 every round_ticks ticks, all fully paid updates run as
+  4. actions apply                apply_actions(); hostile acts spend spare compute first
+  5. budget gate pays             leftover allocation -> pending updates (World.use_compute)
+  6. update round                 every round_ticks ticks, all fully paid updates run as
                                   batched recurrent PPO per bucket (CUDA graphs on GPU)
-  6. actions + physics            apply_actions(), tick()
-  7. rewards                      reward = genome weights . body signals, for survivors
-  8. deaths                       dead agents' rollouts, jobs and brains are dropped
+  7. physics                      tick()
+  8. rewards                      reward = genome weights . body signals, for survivors
+  9. deaths                       dead agents' rollouts, jobs and brains are dropped
 
 Reward signals (silsoc.genome.REWARD_SIGNALS), all about the agent's own body:
-alive (1 for surviving the tick), child (0 until reproduction exists, step 10), energy
+alive (1 for surviving the tick), child (births this tick), energy
 (store fraction), wear (reversible + irreversible), heat ((T - ambient) / 60 at its
-host), damage (0 until conflict exists, step 10).
+host), damage (wear received from attacks).
 """
 
 from __future__ import annotations
@@ -26,12 +27,15 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from silsoc import _core
 from silsoc.brains.batched import _param_shapes
 from silsoc.brains.flops import update_flops
 from silsoc.genome import N_SIGNALS
 from silsoc.learning.budget import LearningBudget
 from silsoc.learning.ppo import PPOConfig, UpdateGraph, dummy_batch, padded_size, ppo_update
 from silsoc.learning.rollout import RolloutBuffer
+
+L = _core.obs_layout
 
 
 class Learner:
@@ -68,7 +72,8 @@ class Learner:
                      + np.asarray(w.agent_wear_irr)[agents])              # wear
         heat = np.asarray(w.heat)[np.asarray(w.agent_site)[agents]]
         sig[:, 4] = heat / p.heat_capacity / 60.0                         # (T - ambient)/60
-        return sig                                                        # child, damage: 0
+        sig[:, 5] = np.asarray(w.agent_recv_damage)[agents] / L.kDamageNorm  # damage received
+        return sig                                                        # child: added by step()
 
     # ---- one tick ----
     def step(self) -> np.ndarray:
@@ -89,11 +94,14 @@ class Learner:
                                  for a in done], dtype=np.float64)
                 self.budget.start(done, cost)
 
+        # Actions first: Take, Attack and Guard spend this tick's spare compute, and
+        # learning gets what is left. The other way round, an agent saving for an update
+        # could never fight or defend itself.
+        env.act()
         self.budget.pay(w)
         if w.tick_count % self.cfg.round_ticks == 0 and self.budget.waiting.any():
             self._update(np.flatnonzero(self.budget.waiting))
 
-        env.act()
         env.tick()
         pool.sync()   # newborns get their inherited brains; the dead lose theirs
 
