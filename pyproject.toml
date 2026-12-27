@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.26", "pyyaml>=6", "pyarrow>=15"]
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 sensors = ["nvidia-ml-py>=12"]
+analysis = ["matplotlib>=3.8"]   # silsoc/analysis/plots.py
 # torch is installed separately from the CUDA 12.8 index (RTX 50-series needs cu128+):
 #   pip install torch --index-url https://download.pytorch.org/whl/cu128
 

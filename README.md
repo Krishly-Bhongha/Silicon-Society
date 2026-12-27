@@ -19,7 +19,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install scikit-build-core nanobind cmake ninja
 pip install torch --index-url https://download.pytorch.org/whl/cu128   # RTX 50-series needs cu128+
-pip install -e ".[dev,sensors]" --no-build-isolation
+pip install -e ".[dev,sensors,analysis]" --no-build-isolation
 ```
 
 Always activate the venv first: editing a `.cpp` file triggers an automatic rebuild on the next
@@ -36,6 +36,20 @@ python scripts/benchmark_loop.py --learn --agents 50 500   # with PPO learning, 
 python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per decision
 ```
 
+## Running experiments
+
+```powershell
+python scripts/run_experiment.py configs/stage1.yaml --out C:\silsoc-runs\stage1-s0 --seed 0
+python scripts/run_experiment.py --resume C:\silsoc-runs\stage1-s0     # after Ctrl+C or a crash
+python scripts/run_experiment.py --replay C:\silsoc-runs\stage1-s0 --out C:\silsoc-runs\stage1-s0-replay
+python scripts/run_experiment.py --plot C:\silsoc-runs\stage1-s0
+```
+
+A resumed run continues bit-identically. Each run directory holds its full settings, code
+version, sensor trace, Parquet logs, weight samples and the last two checkpoints. Checkpoints
+are large (151 MB at 110 small brains): keep run directories outside synced folders such as
+OneDrive. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
+
 ## Layout so far
 
 | Path | What it is |
@@ -44,13 +58,16 @@ python -c "from silsoc.brains.flops import table; print(table())"   # FLOPs per 
 | `sim/bindings/` | nanobind module `silsoc._core` (thin translation layer only) |
 | `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
-| `silsoc/analysis/baselines.py` | Null-model policies (random, scripted forager), comparison only |
+| `silsoc/analysis/` | Null-model policies (random, scripted forager; comparison only), plots from run logs |
 | `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
 | `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate, mutation scale, reproduction mode, kin tag; lineage ids |
 | `silsoc/evolution/` | Inheritance with mutation (Lamarckian weights, brain resizing per gate), lineage and diversity measures |
 | `silsoc/learning/` | Per-agent recurrent PPO, rollouts per decision, budget gate paying updates from shares, `Learner` loop |
+| `silsoc/logging/` | Checkpoints and Parquet logs |
+| `silsoc/config.py`, `configs/` | Run settings: defaults and YAML files (unknown names are errors) |
+| `silsoc/experiment.py` | One recorded run: create, resume, replay |
 | `tests/` | pytest suite: conservation, determinism, calibration, replay |
-| `scripts/` | GPU check, sensor probe |
+| `scripts/` | Experiment runner, benchmark, GPU check, sensor probe |
 
 ## Tick protocol
 

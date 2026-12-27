@@ -107,6 +107,13 @@ Update this file whenever a decision changes. Last updated: 2026-12-22.
   - **Order change:** actions now apply before learning is paid for, in both conditions; otherwise an agent saving for an update could never fight or guard.
   - **Bug fixed (since step 4):** upkeep read each host's temperature while earlier slots were heating it, so later slots paid slightly more. It now uses a snapshot. Experiment numbers above predate this and the change to 10 verbs.
   - Not yet run: the ON vs OFF comparison, and whether the values are balanced.
+- **Logging, checkpoints, resume (step 11, built 2026-12-27; values proposed):** a run directory holds the full config, code version (commit + patch of uncommitted changes), sensor trace, Parquet logs, weight samples and the last 2 checkpoints.
+  - **Resume is bit-identical** to never stopping (tested on CPU and CUDA: world hash, every weight and optimizer tensor, random generators, all log tables). Checked that the test can fail: skipping the restore of any one of 11 pieces of state was noticed every time. Brain row order and batch capacity count as state, because GPU rounding can depend on them. Resuming warns if the code or libraries changed.
+  - **Crash safety:** logs, then trace, then checkpoint, each written atomically. Log parts later than the resumed checkpoint are moved to `discarded/` and recomputed.
+  - **Logs:** metrics every 10 ticks, every birth and death with traits and parents, every gift/theft/attack with kin-tag distance, all agents every 500 ticks, 16 random brains every 5,000 ticks (own random generator, so logging never changes a run; tested). Wall-clock and GPU memory sit in a separate table, the only one that differs between replays.
+  - **Live replay check:** 1,000 ticks of `configs/stage1.yaml` on live sensors (CUDA, one seed), then replayed from its trace: same final state hash (stage 1 criterion 4, at this length; power inflow never changed during it). At the end 113 alive, 0.35 of compute owned, 18 of 50 founder lines, mean generation 17.6.
+  - **Learning is almost absent at these settings:** that run applied 3 PPO updates in 1,000 ticks across ~100 agents. Lives are short (median age under 100 ticks) and a chunk needs 128 decisions. Agrees with finding 5; matters for Step 12.
+  - **Checkpoint size:** 151 MB at 113 agents (brains with optimizer 95, unfinished rollouts 61, world 1.3). Hence every 10,000 ticks, and run directories belong outside OneDrive. A 5 GB brain population would need checkpoints of that order.
 - **Baselines (step 7):** `silsoc/analysis/baselines.py` RandomPolicy and ForagerPolicy, for comparison only, never agent behaviour. Measured over 5 seeds at tick 3000 (50 agents): random 3.6 alive, forager 48.8 alive. **Finding:** the current world is generous enough that a three-line rule survives indefinitely (inflow ~3x forager drain). Expected at this stage (world starts generous, reproduction fills capacity), but learned agents must be compared against the forager, not only random.
 
 - **Problem 3 measured (2026-12-22):** foragers paying real brain costs still survive (H512 depth 3: 34/50 at tick 3000), and 65% of inflow is wasted at full power hosts; at a quarter of the inflow 45/50 survive. Cause: energy is abundant and static, not free thinking. Cutting inflow is not a fix.
@@ -121,6 +128,8 @@ Update this file whenever a decision changes. Last updated: 2026-12-22.
 6. Exact cost model for building a new link (energy per unit latency? material requirements? who may use it?). Decide before stage 3.
 7. Problem 3: which power-over-time mechanisms to build (C1 outages, C2 moving daylight wave, C3 depletion, C4 relocation); recommended C2 + C1. And whether the head-to-head invasion test (forager paying the H64 decision cost) becomes the Step 12 success criterion.
 8. Learning signal (step 9 finding 2): keep the generation-0 genome and let children (step 10) and evolution provide the signal, or start a homeostatic drive (e.g. energy) above zero?
+
+9. Stage 1 says asexual budding only. `configs/stage1.yaml` starts all founders budding, but the 1% mode mutation brought pairing back (3% of agents at tick 1,000). Switch that mutation off for stage 1, or accept it?
 
 ## Rejected
 - LLM-driven agents or any LLM inference.

@@ -1,8 +1,10 @@
 #include "silsoc/world.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 
 #include "silsoc/hash.hpp"
 #include "silsoc/rng.hpp"
@@ -492,85 +494,187 @@ void World::tick(const Environment& env) {
     ++tick_;
 }
 
-std::uint64_t World::state_hash() const {
+// ---------------------------------------------------------------------------
+// state: hashing and checkpoints. Lists of structs go field by field: padding bytes are
+// indeterminate and must never be hashed or stored.
+
+namespace {
+
+struct HashArchive {
     Fnv1a f;
-    const std::uint64_t gh = graph_.hash();
-    f.pod(gh);
-    f.pod(tick_);
-    f.pod(next_id_);
-    f.vec(sites_.energy);
-    f.vec(sites_.energy_cap);
-    f.vec(sites_.inflow_share);
-    f.vec(sites_.heat);
-    f.vec(sites_.salvage);
-    f.vec(sites_.is_power);
-    f.vec(agents_.alive);
-    f.vec(agents_.id);
-    f.vec(agents_.energy);
-    f.vec(agents_.share);
-    f.vec(agents_.wear_rev);
-    f.vec(agents_.wear_irr);
-    f.vec(agents_.age);
-    f.vec(agents_.site);
-    f.vec(agents_.dest);
-    f.vec(agents_.transit_left);
-    f.vec(agents_.flops_used);
-    f.vec(agents_.last_drain);
-    f.vec(agents_.decision_cost);
-    f.vec(agents_.progress);
-    f.vec(agents_.decided);
-    f.vec(agents_.reclaim_request);
-    f.vec(agents_.harvest_request);
-    f.vec(agents_.recv_energy);
-    f.vec(agents_.recv_share);
-    f.vec(agents_.repro_mode);
-    f.vec(agents_.offer_to);
-    f.vec(agents_.offer_expiry);
-    f.vec(agents_.offer_frac);
-    f.vec(agents_.parent_a);
-    f.vec(agents_.parent_b);
-    f.vec(agents_.child_mem);
-    f.vec(agents_.guard_flops);
-    f.vec(agents_.guard_until);
-    f.vec(agents_.recv_damage);
-    f.vec(agents_.stolen);
-    f.vec(agents_.kin_tag);
-    for (const auto* list : {&strikes_pending_, &strikes_last_}) {
-        for (const Strike& s : *list) {
-            const std::uint8_t kind = s.attack ? 1 : 0;
-            f.pod(s.from); f.pod(s.to); f.pod(kind); f.pod(s.flops); f.pod(s.energy); f.pod(s.damage);
-        }
+    template <class T> void operator()(T& v) { f.pod(v); }
+    template <class T> void fixed(std::vector<T>& v) { f.vec(v); }
+    template <class T, class Fn> void list(std::vector<T>& v, Fn fields) {
+        std::uint64_t n = v.size();
+        f.pod(n);
+        for (T& x : v) fields(x);
     }
-    f.pod(memory_free_);
-    // field by field: struct padding bytes are indeterminate and must never be hashed
-    for (const BirthRequest& r : births_pending_) {
-        f.pod(r.a); f.pod(r.b); f.pod(r.frac_a); f.pod(r.frac_b);
+};
+
+struct SaveArchive {
+    std::vector<std::uint8_t> out;
+    void bytes(const void* p, std::size_t n) {
+        const auto* c = static_cast<const std::uint8_t*>(p);
+        out.insert(out.end(), c, c + n);
     }
-    for (const Birth& b : births_last_) {
-        f.pod(b.child); f.pod(b.parent_a); f.pod(b.parent_b); f.pod(b.energy); f.pod(b.share);
+    template <class T> void operator()(T& v) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        bytes(&v, sizeof v);
     }
-    const std::uint8_t flags[3] = {genesis_done_, thought_this_tick_, acted_this_tick_};
-    f.bytes(flags, sizeof flags);
-    f.bytes(rng_actions_.state(), 4 * sizeof(std::uint64_t));
-    f.vec(obs_);
-    f.vec(obs_mask_);
-    f.vec(obs_ids_);
-    f.vec(obs_nbr_host_);
-    f.vec(obs_agent_slot_);
-    f.vec(act_verb_);
-    f.vec(act_target_);
-    f.vec(act_qty_);
-    f.vec(act_item_);
-    for (const auto* list : {&gifts_pending_, &gifts_last_}) {
-        for (const Gift& g : *list) {
-            f.pod(g.from);
-            f.pod(g.to);
-            f.pod(g.energy);
-            f.pod(g.share);
-        }
+    template <class T> void fixed(std::vector<T>& v) {
+        std::uint64_t n = v.size();
+        (*this)(n);
+        bytes(v.data(), n * sizeof(T));
     }
-    for (const EnergyLedger* l : {&cur_, &last_, &total_}) f.pod(*l);
-    return f.h;
+    template <class T, class Fn> void list(std::vector<T>& v, Fn fields) {
+        std::uint64_t n = v.size();
+        (*this)(n);
+        for (T& x : v) fields(x);
+    }
+};
+
+struct LoadArchive {
+    const std::uint8_t* p;
+    std::size_t left;
+    void bytes(void* dst, std::size_t n) {
+        if (n > left) throw std::runtime_error("load_state: truncated state");
+        if (n) std::memcpy(dst, p, n);
+        p += n;
+        left -= n;
+    }
+    template <class T> void operator()(T& v) { bytes(&v, sizeof v); }
+    // Fixed-size buffers are copied in place: Python holds zero-copy views of them.
+    template <class T> void fixed(std::vector<T>& v) {
+        std::uint64_t n = 0;
+        (*this)(n);
+        if (n != v.size()) throw std::runtime_error("load_state: buffer size differs");
+        bytes(v.data(), n * sizeof(T));
+    }
+    template <class T, class Fn> void list(std::vector<T>& v, Fn fields) {
+        std::uint64_t n = 0;
+        (*this)(n);
+        if (n > left) throw std::runtime_error("load_state: truncated state");
+        v.assign(n, T{});
+        for (T& x : v) fields(x);
+    }
+};
+
+constexpr std::uint64_t kStateMagic = 0x3157434F534C4953ull;  // "SILSOCW1"
+static_assert(sizeof(EnergyLedger) % 8 == 0);  // doubles and int64s only: no padding
+
+}  // namespace
+
+template <class Ar>
+void World::visit_state(Ar& ar) {
+    ar(tick_);
+    ar(next_id_);
+    ar.fixed(sites_.energy);
+    ar.fixed(sites_.energy_cap);
+    ar.fixed(sites_.inflow_share);
+    ar.fixed(sites_.heat);
+    ar.fixed(sites_.salvage);
+    ar.fixed(sites_.is_power);
+    ar.fixed(agents_.alive);
+    ar.fixed(agents_.id);
+    ar.fixed(agents_.energy);
+    ar.fixed(agents_.share);
+    ar.fixed(agents_.wear_rev);
+    ar.fixed(agents_.wear_irr);
+    ar.fixed(agents_.age);
+    ar.fixed(agents_.site);
+    ar.fixed(agents_.dest);
+    ar.fixed(agents_.transit_left);
+    ar.fixed(agents_.flops_used);
+    ar.fixed(agents_.last_drain);
+    ar.fixed(agents_.decision_cost);
+    ar.fixed(agents_.progress);
+    ar.fixed(agents_.decided);
+    ar.fixed(agents_.reclaim_request);
+    ar.fixed(agents_.harvest_request);
+    ar.fixed(agents_.recv_energy);
+    ar.fixed(agents_.recv_share);
+    ar.fixed(agents_.repro_mode);
+    ar.fixed(agents_.offer_to);
+    ar.fixed(agents_.offer_expiry);
+    ar.fixed(agents_.offer_frac);
+    ar.fixed(agents_.parent_a);
+    ar.fixed(agents_.parent_b);
+    ar.fixed(agents_.child_mem);
+    ar.fixed(agents_.guard_flops);
+    ar.fixed(agents_.guard_until);
+    ar.fixed(agents_.recv_damage);
+    ar.fixed(agents_.stolen);
+    ar.fixed(agents_.kin_tag);
+    ar(memory_free_);
+    ar(genesis_done_);
+    ar(thought_this_tick_);
+    ar(acted_this_tick_);
+    for (int i = 0; i < 4; ++i) ar(rng_actions_.state()[i]);
+    ar.fixed(obs_);
+    ar.fixed(obs_mask_);
+    ar.fixed(obs_ids_);
+    ar.fixed(obs_nbr_host_);
+    ar.fixed(obs_agent_slot_);
+    ar.fixed(act_verb_);
+    ar.fixed(act_target_);
+    ar.fixed(act_qty_);
+    ar.fixed(act_item_);
+    for (auto* l : {&gifts_pending_, &gifts_last_}) {
+        ar.list(*l, [&](Gift& g) { ar(g.from); ar(g.to); ar(g.energy); ar(g.share); });
+    }
+    for (auto* l : {&strikes_pending_, &strikes_last_}) {
+        ar.list(*l, [&](Strike& s) {
+            ar(s.from); ar(s.to); ar(s.attack); ar(s.flops); ar(s.energy); ar(s.damage);
+        });
+    }
+    ar.list(births_pending_, [&](BirthRequest& r) { ar(r.a); ar(r.b); ar(r.frac_a); ar(r.frac_b); });
+    ar.list(births_last_, [&](Birth& b) {
+        ar(b.child); ar(b.parent_a); ar(b.parent_b); ar(b.energy); ar(b.share);
+    });
+    for (EnergyLedger* l : {&cur_, &last_, &total_}) ar(*l);
+}
+
+std::uint64_t World::state_hash() const {
+    HashArchive ar;
+    ar.f.pod(graph_.hash());
+    const_cast<World*>(this)->visit_state(ar);  // HashArchive only reads
+    return ar.f.h;
+}
+
+std::vector<std::uint64_t> World::state_header() const {
+    using namespace layout;
+    return {kStateMagic, graph_.hash(), static_cast<std::uint64_t>(params_.max_agents),
+            static_cast<std::uint64_t>(kEntities), static_cast<std::uint64_t>(kFeatures),
+            static_cast<std::uint64_t>(kKinDims), static_cast<std::uint64_t>(sizeof(EnergyLedger))};
+}
+
+std::vector<std::uint8_t> World::save_state() const {
+    SaveArchive ar;
+    for (std::uint64_t h : state_header()) ar(h);
+    const_cast<World*>(this)->visit_state(ar);  // SaveArchive only reads
+    Fnv1a sum;
+    sum.bytes(ar.out.data(), ar.out.size());
+    ar(sum.h);
+    return std::move(ar.out);
+}
+
+void World::load_state(const std::uint8_t* data, std::size_t size) {
+    // Check everything first, so a bad file cannot leave a half-loaded world.
+    const std::vector<std::uint64_t> want = state_header();
+    if (size < (want.size() + 1) * 8) throw std::runtime_error("load_state: truncated state");
+    Fnv1a sum;
+    sum.bytes(data, size - 8);
+    std::uint64_t stored = 0;
+    std::memcpy(&stored, data + size - 8, 8);
+    if (stored != sum.h) throw std::runtime_error("load_state: damaged state (checksum)");
+    LoadArchive ar{data, size - 8};
+    for (std::uint64_t w : want) {
+        std::uint64_t h = 0;
+        ar(h);
+        if (h != w) throw std::runtime_error("load_state: state is from another world (graph, size or layout)");
+    }
+    visit_state(ar);
+    if (ar.left != 0) throw std::runtime_error("load_state: unexpected extra data");
 }
 
 }  // namespace silsoc

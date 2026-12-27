@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from silsoc.brains.batched import PACKED_WIDTH, BrainBucket, init_params, sample_actions_np
+from silsoc.brains.batched import PACKED_WIDTH, BrainBucket, L, init_params, sample_actions_np
 from silsoc.brains.flops import HIDDEN_SIZES, MEMORY_BUDGET_BYTES, BrainSpec, decision_flops, memory_bytes
 
 
@@ -71,6 +71,9 @@ class BrainPool:
         # world id -> (parent ids, founder id, generation, birth tick).
         self.lineage: dict[int, tuple] = {}
         self.births = 0
+        self.verb_total = np.zeros(int(L.Verb.Count.value), np.int64)   # decisions per verb so far
+        # Births and deaths for the logger, as (tick, "birth" | "death", genome). None: not kept.
+        self.events: list | None = None
         self.world.memory_free = float(self.memory_budget)
 
     # ---- membership ----
@@ -116,12 +119,16 @@ class BrainPool:
         self.world.set_decision_cost(agent, float(decision_flops(spec)))
         self.world.set_repro_mode(agent, genome.repro_mode)
         self.world.set_kin_tag(agent, genome.kin_tag)
+        if self.events is not None:
+            self.events.append((int(self.world.tick_count), "birth", genome))
         self.world.set_child_mem(agent, float(child_reserve(spec)))
         self.world.memory_free = float(self.memory_budget - self.memory_used)
 
     def remove_agent(self, agent: int) -> None:
         spec = self.spec_of.pop(agent)
-        self.genome_of.pop(agent)
+        genome = self.genome_of.pop(agent)
+        if self.events is not None:
+            self.events.append((int(self.world.tick_count), "death", genome))
         self.reward_w[agent] = 0.0
         self.last_h[agent] = 0.0
         self.memory_used -= memory_bytes(spec)
@@ -240,7 +247,6 @@ class BrainPool:
         rows = [out.numpy()[dec] for _, dec, _, out in jobs]
         packed = np.concatenate([r[:, :PACKED_WIDTH] for r in rows])
         masks = np.concatenate([mask[dec] for _, dec, mask, _ in jobs])
-        from silsoc.brains.batched import L
         pair = obs_all[who, L.kSelf, L.kSelfReproMode] > 0.5   # pairing-mode deciders
         conflict = obs_all[who, L.kSelf, L.kSelfConflict] > 0.5
         acts, logp, ent, value = sample_actions_np(packed, masks, self.rng, pair, conflict)
@@ -250,6 +256,7 @@ class BrainPool:
             self.last_h[who[start:start + k], :H] = r[:, PACKED_WIDTH:]
             start += k
         env.verb[who] = acts["verb"]
+        self.verb_total += np.bincount(acts["verb"], minlength=len(self.verb_total))
         env.target[who] = acts["target"]
         env.item[who] = acts["item"]
         env.qty[who] = acts["qty"]

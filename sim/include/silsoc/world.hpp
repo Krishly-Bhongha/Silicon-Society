@@ -278,6 +278,16 @@ public:
     const EnergyLedger& total_ledger() const { return total_; }
     std::uint64_t state_hash() const;
 
+    // ---- checkpoints (step 11) ----
+    // Everything that can influence the future or is visible outside, as bytes. Load into
+    // a World built from the SAME WorldParams; it then continues bit-identically. Throws
+    // (before changing anything) on a damaged state or one from another graph or layout.
+    std::vector<std::uint8_t> save_state() const;
+    void load_state(const std::uint8_t* data, std::size_t size);
+    // Resolved in the last tick: who took from, hurt or gave to whom.
+    const std::vector<Strike>& strikes_last() const { return strikes_last_; }
+    const std::vector<Gift>& gifts_last() const { return gifts_last_; }
+
     // ---- observation and action buffers (zero-copy views in Python) ----
     std::vector<float>& obs() { return obs_; }                  // [max_agents][E][F]
     std::vector<std::uint8_t>& obs_mask() { return obs_mask_; } // [max_agents][E]
@@ -288,6 +298,11 @@ public:
     std::vector<std::int32_t>& act_item() { return act_item_; }
 
 private:
+    // The ONE list of world state. Hashing, saving and loading all walk it, so they cannot
+    // disagree. A new state field must be added here (and only here).
+    template <class Ar>
+    void visit_state(Ar& ar);
+    std::vector<std::uint64_t> state_header() const;
     bool valid_agent(int a) const;
     void observe(int agent, const std::vector<std::vector<int>>& at_site);
     void clear_observation(int agent);

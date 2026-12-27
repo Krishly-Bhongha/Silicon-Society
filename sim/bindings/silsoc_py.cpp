@@ -276,6 +276,27 @@ NB_MODULE(_core, m) {
             }
             return out;
         })
+        // Transfers resolved in the last tick: (from, to, energy, share) and
+        // (from, to, is_attack, energy, damage).
+        .def_prop_ro("gifts_last", [](const World& w) {
+            nb::list out;
+            for (const Gift& g : w.gifts_last()) out.append(nb::make_tuple(g.from, g.to, g.energy, g.share));
+            return out;
+        })
+        .def_prop_ro("strikes_last", [](const World& w) {
+            nb::list out;
+            for (const Strike& s : w.strikes_last()) {
+                out.append(nb::make_tuple(s.from, s.to, s.attack, s.energy, s.damage));
+            }
+            return out;
+        })
+        .def("save_state", [](const World& w) {
+            const auto s = w.save_state();
+            return nb::bytes(reinterpret_cast<const char*>(s.data()), s.size());
+        })
+        .def("load_state", [](World& w, nb::bytes b) {
+            w.load_state(reinterpret_cast<const std::uint8_t*>(b.c_str()), b.size());
+        }, nb::arg("state"))
         .def("think", &World::think)
         .def("apply_actions", &World::apply_actions)
         // Observation buffers: read-only views [max_agents, E, F], [max_agents, E].

@@ -57,6 +57,7 @@ public:
 
     // Raw state, for state hashing (a generator mid-stream is part of world state).
     const std::uint64_t* state() const { return s_; }
+    std::uint64_t* state() { return s_; }  // restoring a checkpoint
 
 private:
     static constexpr std::uint64_t rotl(std::uint64_t x, int k) {

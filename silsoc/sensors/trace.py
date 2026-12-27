@@ -45,6 +45,21 @@ class TraceRecorder:
     def __len__(self) -> int:
         return len(self._cols["tick"])
 
+    def last_scales(self) -> tuple[float, float]:
+        return self._cols["inflow_scale"][-1], self._cols["shed_scale"][-1]
+
+    @classmethod
+    def resume(cls, path: str | Path, next_tick: int) -> "TraceRecorder":
+        """Continue a saved trace from `next_tick` (a resumed run); later rows, recorded
+        after the checkpoint being resumed, are dropped."""
+        table = pq.read_table(path)
+        meta = json.loads(table.schema.metadata[_META_KEY])
+        rec = cls(InflowMapping.from_json(meta.pop("mapping")), meta)
+        rec._cols = table.slice(0, next_tick).to_pydict()
+        if len(rec) and rec._cols["tick"] != list(range(next_tick)):
+            raise ValueError(f"trace does not cover ticks 0..{next_tick - 1}")
+        return rec
+
     def save(self, path: str | Path) -> None:
         table = pa.table(self._cols)
         meta = {"mapping": self.mapping.to_json(), **{k: str(v) for k, v in self.meta.items()}}
