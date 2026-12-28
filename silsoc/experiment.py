@@ -12,7 +12,8 @@ Run directory:
   trace.parquet     the raw sensor readings of every tick (replay source)
   metrics/ births/ deaths/ interactions/ agents/ updates/ decisions/ hosts/ perf/   see silsoc.logging.parquet_logger
   weights/          brains of a sample of living agents, with their genomes
-  checkpoints/      the latest `keep_checkpoints` full states
+  checkpoints/      the latest `keep_checkpoints` full states; deleted once the run is over,
+                    unless logging.keep_finished
   result.json       written when the run is over: why (done | extinct), tick, world hash
 """
 
@@ -154,7 +155,8 @@ class Experiment:
         run_dir = Path(run_dir)
         found = sorted((run_dir / "checkpoints").glob("tick-*.pt"))
         if not found:
-            raise FileNotFoundError(f"no checkpoint in {run_dir}")
+            over = " (the run is over and its checkpoints were deleted)" if (run_dir / "result.json").exists() else ""
+            raise FileNotFoundError(f"no checkpoint in {run_dir}{over}")
         tick = int(found[-1].stem.split("-")[1])
         self = cls(load_config(run_dir / "run.yaml"), run_dir,
                    TraceRecorder.resume(run_dir / "trace.parquet", tick))
@@ -189,15 +191,23 @@ class Experiment:
         if t % g["checkpoint_every"] == 0:
             self.checkpoint()
 
-    def run(self, until: int | None = None, stop=lambda: False) -> str:
+    def run(self, until: int | None = None, stop=lambda: False, full=lambda: "") -> str:
         """Run to `until` ticks (default: the config's). stop() is asked after every tick.
-        Ends with a checkpoint. Returns "done", "stopped" or "extinct"."""
+        full() is asked at the start and after every regular checkpoint: a reason to stop, or
+        "" (silsoc.storage.StorageGuard). Ends with a checkpoint. Returns "done", "stopped",
+        "extinct" or "full" (the reason is then in self.warnings)."""
         until = self.cfg["ticks"] if until is None else until
-        why = "done"
+        why, every, first = "done", self.cfg["logging"]["checkpoint_every"], True
         while self.world.tick_count < until:
             if self.world.n_alive == 0:
                 why = "extinct"
                 break
+            if first or self.world.tick_count % every == 0:
+                first, reason = False, full()
+                if reason:
+                    why = "full"
+                    self.warnings.append(reason)
+                    break
             self.step()
             if stop():
                 why = "stopped"
@@ -206,7 +216,17 @@ class Experiment:
         if why == "extinct" or (why == "done" and self.world.tick_count >= self.cfg["ticks"]):
             result = {"why": why, "tick": int(self.world.tick_count), "hash": f"{self.world.state_hash():016x}"}
             (self.dir / "result.json").write_text(json.dumps(result), "utf-8")
+            if not self.cfg["logging"]["keep_finished"]:
+                self._delete_checkpoints()
         return why
+
+    def _delete_checkpoints(self) -> None:
+        """The run is over: its logs, trace and weight samples stay, its full states go."""
+        g, t = self.cfg["logging"], int(self.world.tick_count)
+        if g["weights_every"] and not (self.dir / "weights" / f"tick-{t:010d}.pt").exists():
+            self._save_weights()      # or the final brains would be lost
+        for p in (self.dir / "checkpoints").glob("tick-*.pt"):
+            p.unlink()
 
     def checkpoint(self) -> None:
         """Logs, then the trace, then the state: whatever a crash interrupts, the newest

@@ -12,7 +12,7 @@ from silsoc.brains.batched import init_params
 from silsoc.brains.flops import BrainSpec
 from silsoc.config import load_config
 from silsoc.evolution.inherit import child_genome
-from silsoc.genome import Genome
+from silsoc.genome import GEN0_MUTATION_SCALE, Genome
 from silsoc.study import Study, evaluate, load_study, sign_flip_p, write_report
 
 CFG = load_config({"sensors": {"source": "fixed"}, "evolution": {"mode_mutation": 0.0}})
@@ -46,7 +46,7 @@ def test_drift_mutates_once_per_generation_without_touching_the_founders():
     out = drift(b, [0, 1, 30], CFG, seed=3)
     assert all(torch.equal(p[k], q[k]) for (_, p), q in zip(b, before) for k in q)
     assert any(all(torch.equal(out[0][1][k], p[k]) for k in p) for _, p in b if out[0][1]["head_w"].shape == p["head_w"].shape)
-    assert out[2][0].mutation_scale != 0.3 and out[2][0].repro_mode == 0
+    assert out[2][0].mutation_scale != GEN0_MUTATION_SCALE and out[2][0].repro_mode == 0
     assert weight_growth(out[2:], b) > weight_growth(out[1:2], b) * 1.2      # relative noise adds up
 
 

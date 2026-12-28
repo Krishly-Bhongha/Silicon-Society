@@ -31,8 +31,9 @@ def gen0_reward() -> np.ndarray:
 
 
 # Weight noise per birth, relative to each tensor's RMS. 0.01 and 0.03 gave selection nothing
-# to act on; 0.3 was the best of those measured (DESIGN_STATUS, step 10a finding 5).
-GEN0_MUTATION_SCALE = 0.3
+# to act on; 0.3 beat 0.1 over 5,000 ticks (DESIGN_STATUS, step 10a finding 5), but over 30,000
+# ticks it evolves down to 0.12-0.15. 0.15 itself has not been compared yet.
+GEN0_MUTATION_SCALE = 0.15
 KIN_DIMS = 4   # length of the visible kin tag (obs_layout.kKinDims)
 
 

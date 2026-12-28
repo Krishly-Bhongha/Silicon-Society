@@ -7,6 +7,7 @@ founders:
   count: 50
   brains: [[64, 0], [64, 2], [256, 0], [256, 2]]   # room to shrink and to grow in both traits
   pairing_fraction: 0.0
+  mutation_scale: 0.3         # the default when Stage 1 ran; now 0.15
 evolution:
   mode_mutation: 0.0          # budding only: mutation cannot bring pairing back
 world:

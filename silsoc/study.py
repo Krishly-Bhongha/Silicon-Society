@@ -30,6 +30,7 @@ import yaml
 
 from silsoc import _core
 from silsoc.config import load_config
+from silsoc.storage import SETTINGS
 
 ALPHA = 0.05
 MIN_PAIRS = 6            # fewer surviving pairs: criterion 3 is undecided
@@ -85,7 +86,7 @@ def freeze_code(out: Path) -> Path:
 
 
 def _child_env(code: Path) -> dict:
-    env = {**os.environ, "PYTHONPATH": str(code)}
+    env = {**os.environ, "PYTHONPATH": str(code), "SILSOC_STORAGE": str(SETTINGS)}
     # An editable install would redirect `import silsoc` to the repository (and rebuild it).
     parents = Path(_core.__file__).parents
     if "SKBUILD_EDITABLE_SKIP" not in env and len(parents) > 3:

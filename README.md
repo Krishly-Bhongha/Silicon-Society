@@ -15,8 +15,8 @@ emerge when computation itself is scarce?
 Requires Python 3.11+ and Visual Studio Build Tools 2022 (C++ workload).
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+python -m venv C:\silsoc-env          # 4.6 GB: keep it out of synced folders such as OneDrive
+C:\silsoc-env\Scripts\Activate.ps1
 pip install scikit-build-core nanobind cmake ninja
 pip install torch --index-url https://download.pytorch.org/whl/cu128   # RTX 50-series needs cu128+
 pip install -e ".[dev,sensors,analysis]" --no-build-isolation
@@ -47,9 +47,9 @@ python scripts/run_experiment.py --stats C:\silsoc-runs\stage1-s0     # learning
 ```
 
 A resumed run continues bit-identically. Each run directory holds its full settings, code
-version, sensor trace, Parquet logs, weight samples and the last two checkpoints. Checkpoints
-are large (151 MB at 110 small brains): keep run directories outside synced folders such as
-OneDrive. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
+version, sensor trace, Parquet logs, weight samples and, until the run is over, the last two
+checkpoints. Checkpoints are large (151 MB at 110 small brains): runs inside OneDrive are refused,
+and `configs/storage.yaml` limits the disk space of each world and of the whole project. Read a table with `silsoc.logging.read_table(run_dir, "metrics")`.
 
 A replicated study (conditions x seeds, skill tests, verdict by rules fixed in advance) runs from one
 command, and continues if you run the same command again:

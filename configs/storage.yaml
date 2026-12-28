@@ -1,0 +1,6 @@
+# Disk limits. Checked before runs start and at every checkpoint while they run; edits to this
+# file also reach studies that are already running.
+limit_gb: 20                       # the whole project
+max_world_gb: 2                    # one world's run directory, at its largest
+finished_world_gb: 0.1             # expected per finished world: logs, weights and trace
+folders: [".", "C:/silsoc-runs", "C:/silsoc-env"]   # counted; relative to the repository

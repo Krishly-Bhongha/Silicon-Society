@@ -23,6 +23,7 @@ def main() -> None:
         assay_run(Path(a.assay[0]), a.assay[1])
         return
     from silsoc.analysis.plots import plot_study
+    from silsoc.storage import check_start
     if a.report:
         write_report(a.report)
         plot_study(a.report)
@@ -31,7 +32,11 @@ def main() -> None:
     if not a.plan or a.out is None:
         ap.error("give a plan and --out")
     try:
-        Study(a.plan, a.out, a.jobs).run()
+        study = Study(a.plan, a.out, a.jobs)
+        names = [study.repeat] + [f"{c}-s{seed}" for c, seed in study.runs]
+        check_start(a.out, sum(not (study.dir(n) / "result.json").exists() for n in names), a.jobs,
+                    any(c["logging"]["keep_finished"] for c in study.s["configs"].values()))
+        study.run()
     except KeyboardInterrupt:
         print("stopped; run the same command again to continue")
         return

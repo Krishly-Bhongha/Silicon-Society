@@ -17,6 +17,7 @@ from silsoc.experiment import Experiment
 from silsoc.logging import checkpoint as ck
 from silsoc.logging import read_table
 from silsoc.logging.parquet_logger import TABLES
+from silsoc.storage import StorageGuard, check_start
 
 BUSY = {
     "ticks": 120, "device": "cpu",
@@ -27,7 +28,7 @@ BUSY = {
     "learning": {"steps": 8, "piece": 4, "epochs": 2, "round_ticks": 4},
     # 45 is not a multiple of metrics_every: checkpoints cut metrics intervals in two
     "logging": {"metrics_every": 10, "agents_every": 30, "decisions_every": 5, "weights_every": 50, "weights_sample": 4,
-                "checkpoint_every": 45},
+                "checkpoint_every": 45, "keep_finished": True},
 }
 
 
@@ -277,3 +278,59 @@ def test_plots_are_written(full):
     from silsoc.analysis.plots import plot_run
     for p in plot_run(full.dir):
         assert p.stat().st_size > 10_000
+
+
+# ---- storage ----------------------------------------------------------------------------
+
+def test_finished_run_deletes_its_checkpoints_but_keeps_the_final_brains(tmp_path):
+    e = Experiment.create(config(ticks=20, logging={**BUSY["logging"], "keep_finished": False}), tmp_path / "r")
+    e.run(until=10)
+    assert list((e.dir / "checkpoints").glob("tick-*.pt"))         # stopped, not over: can be resumed
+    e.run()
+    assert not list((e.dir / "checkpoints").glob("tick-*.pt"))
+    assert (e.dir / "weights/tick-0000000020.pt").exists() and (e.dir / "trace.parquet").exists()
+    with pytest.raises(FileNotFoundError, match="over"):
+        Experiment.resume(e.dir)
+
+
+def limits(tmp_path, **over):
+    """A settings file whose project is tmp_path/data, holding 2 MB."""
+    (tmp_path / "data").mkdir(exist_ok=True)
+    (tmp_path / "data/x").write_bytes(bytes(2_000_000))
+    f = tmp_path / "storage.yaml"
+    f.write_text(yaml.safe_dump({"limit_gb": 0.01, "folders": [str(tmp_path / "data")], "max_world_gb": 0.003,
+                                 "finished_world_gb": 0.001, **over}), "utf-8")
+    return f
+
+
+def test_storage_limit_refuses_runs_that_could_pass_it(tmp_path, monkeypatch):
+    f, out = limits(tmp_path), tmp_path / "data/out"
+    check_start(out, 4, 2, settings=f)                              # 2 + 2 x 3 + 2 x 1 = 10 MB
+    for worlds, at_once, keep in ((5, 2, False), (4, 3, False), (4, 2, True)):
+        with pytest.raises(SystemExit, match="storage limit"):
+            check_start(out, worlds, at_once, keep, settings=f)
+    monkeypatch.setenv("OneDrive", str(tmp_path))
+    with pytest.raises(SystemExit, match="OneDrive"):
+        check_start(out, 1, 1, settings=f)
+
+
+@pytest.mark.parametrize("limit", ["max_world_gb", "limit_gb"])
+def test_running_world_stops_at_the_limit_and_resumes_identically(full, tmp_path, limit):
+    plenty, d = {"limit_gb": 100, "max_world_gb": 100}, tmp_path / "data/r"
+    a = Experiment.create(config(), d)
+    f = limits(tmp_path, **plenty)
+    calls = []
+
+    def guard() -> str:
+        calls.append(a.world.tick_count)
+        if a.world.tick_count == 90:                                # the disk fills up while running
+            limits(tmp_path, **{**plenty, limit: 0.001})
+        return StorageGuard(d, f)()
+
+    assert a.run(full=guard) == "full" and calls == [0, 45, 90]
+    assert limit in a.warnings[-1] and not (d / "result.json").exists()
+    assert [p.stem for p in (d / "checkpoints").glob("tick-*.pt")] == ["tick-0000000090"]   # older one dropped first
+    limits(tmp_path, **plenty)
+    b = Experiment.resume(d)
+    assert b.run(full=StorageGuard(d, f)) == "done"
+    assert_same_run(full, b)

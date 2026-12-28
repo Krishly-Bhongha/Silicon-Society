@@ -41,6 +41,7 @@ DEFAULTS = {
     "logging": {
         "metrics_every": 10, "agents_every": 500, "decisions_every": 50, "weights_every": 5_000, "weights_sample": 16,
         "checkpoint_every": 10_000, "keep_checkpoints": 2,
+        "keep_finished": False,          # True: a finished run keeps its checkpoints, to be extended later
     },
 }
 

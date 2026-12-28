@@ -67,8 +67,11 @@ def main() -> None:
     else:
         cfg = replay_config(a.replay) if a.replay else load_config(a.config)
         cfg.update({k: v for k, v in (("seed", a.seed), ("ticks", a.ticks)) if v is not None})
+        from silsoc.storage import check_start
+        check_start(a.out, 1, 1)
         exp = Experiment.create(cfg, a.out)
 
+    from silsoc.storage import StorageGuard
     asked = []
     signal.signal(signal.SIGINT, lambda *_: asked.append(True))
     shown = {"time": time.time(), "tick": exp.world.tick_count}
@@ -82,8 +85,11 @@ def main() -> None:
         return bool(asked)
 
     try:
-        why = exp.run(stop=after_tick)
+        why = exp.run(stop=after_tick, full=StorageGuard(exp.dir))
         print(f"{why} at tick {exp.world.tick_count}, state {exp.world.state_hash():016x}, in {exp.dir}")
+        if why == "full":
+            raise SystemExit(f"storage limit: {exp.warnings[-1]}. Saved: free space or change "
+                             f"configs/storage.yaml, then --resume {exp.dir}")
     finally:
         exp.close()
 
