@@ -26,14 +26,14 @@ from silsoc.brains.batched import BrainBucket
 from silsoc.brains.flops import BrainSpec
 from silsoc.genome import Genome
 
-FORMAT = 1
+FORMAT = 2             # 2: life records (step 13)
 
 # Every attribute of the stateful objects, sorted into saved and rebuilt. A test compares
 # these with the live objects, so a new attribute cannot be forgotten silently.
 _POOL_ARRAYS = ("reward_w", "last_logp", "last_value", "last_entropy", "last_h", "id_of", "verb_total")
 POOL_SAVED = {*_POOL_ARRAYS, "seed", "memory_budget", "memory_used", "buckets", "spec_of", "genome_of",
               "rng", "evo_rng", "lineage", "births"}
-POOL_REBUILT = {"world", "device", "events", "mode_mutation"}
+POOL_REBUILT = {"world", "device", "events", "mode_mutation", "_origin"}      # _origin: empty between ticks
 ROLLOUT_SMALL = ("boot", "cur", "ptr", "job", "acc_r", "acc_d")          # one entry per slot
 ROLLOUT_ROWS = ("obs", "mask", "logp", "value", "rew", "disc", "hs")     # big: rows in use only
 ROLLOUT_SAVED = {*ROLLOUT_SMALL, *ROLLOUT_ROWS, "acts"}
@@ -42,7 +42,7 @@ BUDGET_ARRAYS = ("cost", "paid", "pending", "waiting")
 BUDGET_SAVED = {*BUDGET_ARRAYS, "total_paid", "updates"}
 LEARNER_SAVED = {"rollout", "budget", "_rounds", "_alive", "last_stats", "graph_evictions"}
 LEARNER_REBUILT = {"env", "pool", "cfg", "reward_scale", "_graphs", "_graph_bytes", "_graph_used",
-                   "use_graphs", "graph_memory_budget"}
+                   "use_graphs", "graph_memory_budget", "events"}
 
 
 def _t(a: np.ndarray) -> torch.Tensor:

@@ -180,9 +180,13 @@ def assay_run(study_json: Path, name: str) -> None:
     tests = {f"tick {t}": (b, None) for t, b in snaps.items()}
     tests["drift"] = (drift(founders, [g.generation for g, _ in last], cfg, seed), None)
     tests["random"], tests["forager"] = (last, "random"), (last, "forager")
-    res = {k: [float(lifetimes(cfg, b, net, s["assay"]["ticks"], pol).mean()) for net in s["assay"]["networks"]]
-           for k, (b, pol) in tests.items()}
-    res = {"lifetimes": res, "last_tick": max(snaps), "weight_growth": weight_growth(last, founders),
+    each = {k: [lifetimes(cfg, b, net, s["assay"]["ticks"], pol) for net in s["assay"]["networks"]]
+            for k, (b, pol) in tests.items()}
+    res = {"lifetimes": {k: [float(x.mean()) for x in v] for k, v in each.items()},
+           # skill of every single brain, to compare with its size, ancestry and learning
+           "brains": [{"tick": t, "id": g.genome_id, "hidden": g.spec.hidden, "depth": g.spec.depth,
+                       "generation": g.generation, "lifetimes": [float(x[i]) for x in each[f"tick {t}"]]}
+                      for t, b in snaps.items() for i, (g, _) in enumerate(b)], "last_tick": max(snaps), "weight_growth": weight_growth(last, founders),
            "generation": float(np.mean([g.generation for g, _ in last]))}
     path = out / "assay" / f"{name}.json"
     path.parent.mkdir(exist_ok=True)

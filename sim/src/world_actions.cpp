@@ -160,10 +160,34 @@ void World::apply_actions() {
 
 void World::apply_one(int a) {
     const int verb = act_verb_[a];
-    if (verb == static_cast<int>(Verb::Noop)) return;
     const int qty = act_qty_[a];
+    const auto book_decision = [&](bool ok) {
+        const auto base = static_cast<std::size_t>(a);
+        std::int64_t* d = &measures_.decision[base * decision::kColumns];
+        const int row = act_target_[a];
+        std::int64_t whom = -1;  // Move: a host; Give, Take, Attack, Reproduce: an agent's id
+        if (verb == static_cast<int>(Verb::Move)) {
+            if (row >= kNbr0 && row < kNbr0 + kMaxNbr) whom = obs_nbr_host_[base * kMaxNbr + row - kNbr0];
+        } else if (row >= kAgent0 && row < kAgent0 + kMaxAgents) {
+            whom = static_cast<std::int64_t>(obs_ids_[base * kEntities + row]);
+        }
+        d[decision::tick] = tick_;
+        d[decision::verb] = verb;
+        d[decision::target] = whom;
+        d[decision::item] = act_item_[a];
+        d[decision::qty] = qty;
+        d[decision::ok] = ok;
+        if (verb < 0 || verb >= static_cast<int>(Verb::Count)) return;
+        book(a, static_cast<tally::Column>(tally::did_noop + verb), 1);
+        if (!ok) book(a, static_cast<tally::Column>(tally::failed_noop + verb), 1);
+    };
+    if (verb == static_cast<int>(Verb::Noop)) {
+        book_decision(true);
+        return;
+    }
     if (verb < 0 || verb >= static_cast<int>(Verb::Count) || qty < 0 || qty >= kQtyBins) {
         ++cur_.invalid_actions;
+        book_decision(false);
         return;
     }
     const double frac = kQtyFrac[qty];
@@ -205,6 +229,7 @@ void World::apply_one(int a) {
         default:
             ok = false;
     }
+    book_decision(ok);
     if (ok) {
         ++cur_.actions;
     } else {
@@ -283,6 +308,7 @@ bool World::do_strike(int a, int target_row, bool attack, double frac) {
     const double p = use_compute(a, frac * (allocation_flops(a) - agents_.flops_used[a]));
     if (p <= 0) return false;  // no spare compute: nothing to strike with
     cur_.conflict_flops += p;
+    measures_.fighting[a] += p;
     strikes_pending_.push_back({a, j, attack, p, 0.0, 0.0});
     return true;
 }
@@ -292,6 +318,7 @@ bool World::do_guard(int a, double frac) {
     const double g = use_compute(a, frac * (allocation_flops(a) - agents_.flops_used[a]));
     if (g <= 0) return false;
     cur_.conflict_flops += g;
+    measures_.fighting[a] += g;
     ++cur_.guards;
     agents_.guard_flops[a] = g;  // replaces any earlier guard
     agents_.guard_until[a] = tick_ + params_.conflict.guard_ticks - 1;
@@ -308,6 +335,7 @@ void World::maintain(int a, double frac) {
     agents_.wear_rev[a] = std::max(0.0, agents_.wear_rev[a] - spend * bp.maintain_efficiency);
     cur_.drained += spend;
     cur_.maintain_energy += spend;
+    book(a, tally::out_repair, spend);
     add_heat(agents_.site[a], spend);
 }
 
@@ -334,6 +362,8 @@ void World::resolve_harvests() {
         got = std::min(got, params_.body.store_max - agents_.energy[a]);
         const double taken = harvest(s, got);  // harvest() also guards the live stock
         agents_.energy[a] += taken;
+        book(a, tally::harvest_asked, req);
+        book(a, tally::in_harvest, taken);
     }
 }
 
@@ -362,6 +392,10 @@ void World::resolve_gifts() {
         agents_.recv_energy[g.to] += e;
         agents_.recv_share[g.to] += sh;
         cur_.given_energy += e;
+        book(g.from, tally::out_gifts, e);
+        book(g.to, tally::in_gifts, e);
+        book(g.from, tally::share_gave, sh);
+        book(g.to, tally::share_received, sh);
         cur_.given_share += sh;
         resolved.push_back({g.from, g.to, e, sh});
     }
@@ -376,6 +410,7 @@ void World::resolve_strikes() {
     std::fill(agents_.recv_damage.begin(), agents_.recv_damage.end(), 0.0);
     std::fill(agents_.stolen.begin(), agents_.stolen.end(), 0.0);
     strikes_last_.clear();
+    strike_details_last_.clear();
     if (strikes_pending_.empty()) return;
     const ConflictParams& c = params_.conflict;
     const std::vector<double> held = agents_.energy;
@@ -395,12 +430,15 @@ void World::resolve_strikes() {
             wanted[k.to] += k.energy;
         }
         strikes_last_.push_back(k);
+        strike_details_last_.push_back({k.flops, g});
     }
     for (Strike& k : strikes_last_) {
         if (k.attack) {
             agents_.wear_rev[k.to] += k.damage;
             agents_.recv_damage[k.to] += k.damage;
             cur_.damage += k.damage;
+            book(k.to, tally::damage_taken, k.damage);
+            book(k.from, tally::damage_dealt, k.damage);
             ++cur_.attacks;
         } else {
             if (wanted[k.to] > held[k.to]) k.energy *= held[k.to] / wanted[k.to];
@@ -409,10 +447,19 @@ void World::resolve_strikes() {
             agents_.energy[k.from] += k.energy;
             agents_.stolen[k.to] += k.energy;
             cur_.taken_energy += k.energy;
+            book(k.to, tally::out_robbed, k.energy);
+            book(k.from, tally::in_theft, k.energy);
             ++cur_.takes;
         }
     }
     strikes_pending_.clear();
+}
+
+void World::birth_failed(const BirthRequest& r, birth_fail::Reason why) {
+    ++cur_.failed_births;
+    ++measures_.birth_fails[why];
+    book(r.a, tally::failed_births, 1);
+    if (r.b >= 0) book(r.b, tally::failed_births, 1);
 }
 
 void World::resolve_births() {
@@ -430,9 +477,10 @@ void World::resolve_births() {
         const int np = r.b >= 0 ? 2 : 1;
         const double cost_each = params_.birth_cost / np;
         const int site = agents_.site[r.a];
-        bool ok = true;
+        bool ok = true, present = true;  // `present` only names the reason of a failure
         for (int k = 0; k < np; ++k) {
             const int p = ps[k];
+            present = present && agents_.alive[p] && !used[p] && agents_.dest[p] < 0 && agents_.site[p] == site;
             ok = ok && agents_.alive[p] && !used[p] && agents_.dest[p] < 0 &&
                  agents_.site[p] == site && agents_.energy[p] >= cost_each;
         }
@@ -440,7 +488,10 @@ void World::resolve_births() {
                                     : agents_.child_mem[r.a];
         const int slot = ok ? free_slot() : -1;
         if (!ok || slot < 0 || mem > memory_free_) {
-            ++cur_.failed_births;
+            birth_failed(r, !present ? birth_fail::parent_unavailable
+                            : !ok    ? birth_fail::parent_poor
+                            : slot < 0 ? birth_fail::world_full
+                                       : birth_fail::memory_full);
             continue;
         }
         double e[2] = {0, 0}, sh[2] = {0, 0}, e_total = 0, sh_total = 0;
@@ -457,7 +508,7 @@ void World::resolve_births() {
             : agents_.decision_cost[r.a];
         if (e_total < params_.min_child_energy ||
             sh_total * params_.compute.budget_flops < params_.min_child_think * think) {
-            ++cur_.failed_births;
+            birth_failed(r, e_total < params_.min_child_energy ? birth_fail::child_poor : birth_fail::child_slow);
             continue;
         }
         const double scale = e_total > store_max ? store_max / e_total : 1.0;  // child's store
@@ -469,6 +520,10 @@ void World::resolve_births() {
             agents_.share[p] -= sh[k];
             e_total += e[k];
             used[p] = 1;
+            book(p, tally::out_birth_cost, cost_each);
+            book(p, tally::out_to_children, e[k]);
+            book(p, tally::share_to_children, sh[k]);
+            book(p, tally::children, 1);
             cur_.drained += cost_each;
             cur_.birth_cost += cost_each;
             add_heat(site, cost_each);

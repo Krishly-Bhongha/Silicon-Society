@@ -31,6 +31,7 @@
 #include "silsoc/graph.hpp"
 #include "silsoc/obs_layout.hpp"
 #include "silsoc/physiology.hpp"
+#include "silsoc/tally.hpp"
 #include "silsoc/rng.hpp"
 
 namespace silsoc {
@@ -288,6 +289,23 @@ public:
     const std::vector<Strike>& strikes_last() const { return strikes_last_; }
     const std::vector<Gift>& gifts_last() const { return gifts_last_; }
 
+    // ---- measurements (tally.hpp): read by the logs, never by the world ----
+    struct StrikeDetail { double flops = 0, guard = 0; };  // compute on both sides
+    struct Measures {
+        std::vector<double> life;            // [max_agents][tally::kColumns], since birth
+        std::vector<double> recent;          // [max_agents][tally::kFlows], fading sums
+        std::vector<std::int64_t> decision;  // [max_agents][decision::kColumns]
+        std::vector<double> total;           // [tally::kColumns], all agents that ever lived
+        std::vector<std::int64_t> birth_fails;  // [birth_fail::kReasons]
+        // Within the current tick only:
+        std::vector<double> flow, thinking, fighting;
+    };
+    const Measures& measures() const { return measures_; }
+    const std::vector<StrikeDetail>& strike_details_last() const { return strike_details_last_; }
+    // Saved next to the world state, so a resumed run continues its records.
+    std::vector<std::uint8_t> save_measures() const;
+    void load_measures(const std::uint8_t* data, std::size_t size);
+
     // ---- observation and action buffers (zero-copy views in Python) ----
     std::vector<float>& obs() { return obs_; }                  // [max_agents][E][F]
     std::vector<std::uint8_t>& obs_mask() { return obs_mask_; } // [max_agents][E]
@@ -316,6 +334,14 @@ private:
     bool guarding(int agent) const { return agents_.guard_until[agent] >= tick_; }
     void resolve_strikes();
     int free_slot() const;
+    void book(int agent, tally::Column c, double x) {
+        measures_.life[static_cast<std::size_t>(agent) * tally::kColumns + c] += x;
+        measures_.total[c] += x;
+        if (c < tally::kFlows) measures_.flow[static_cast<std::size_t>(agent) * tally::kFlows + c] += x;
+    }
+    void birth_failed(const BirthRequest& r, birth_fail::Reason why);
+    template <class Ar>
+    void visit_measures(Ar& ar);
     void init_slot(int slot, int site, double energy, double share);
     void resolve_harvests();
     void resolve_gifts();
@@ -352,6 +378,8 @@ private:
     double memory_free_ = 1e300;  // unlimited until a brain pool sets it
     std::vector<Birth> births_last_;
     EnergyLedger cur_, last_, total_;
+    Measures measures_;
+    std::vector<StrikeDetail> strike_details_last_;
 };
 
 }  // namespace silsoc

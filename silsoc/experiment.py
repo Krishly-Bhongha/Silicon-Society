@@ -10,7 +10,7 @@ Run directory:
   meta.json         git commit, library versions, device, and every resume; code-*.patch
                     holds uncommitted changes to tracked files, if there were any
   trace.parquet     the raw sensor readings of every tick (replay source)
-  metrics/ births/ deaths/ interactions/ agents/ perf/    see silsoc.logging.parquet_logger
+  metrics/ births/ deaths/ interactions/ agents/ updates/ decisions/ hosts/ perf/   see silsoc.logging.parquet_logger
   weights/          brains of a sample of living agents, with their genomes
   checkpoints/      the latest `keep_checkpoints` full states
   result.json       written when the run is over: why (done | extinct), tick, world hash
@@ -119,7 +119,7 @@ class Experiment:
         if self.learner is not None:
             self.learner.graph_memory_budget = int(self.cfg["graph_memory_gb"] * 1e9)
         self.log = ParquetLogger(self.dir, self.world, self.pool, self.learner,
-                                 g["metrics_every"], g["agents_every"])
+                                 g["metrics_every"], g["agents_every"], g["decisions_every"])
 
     @classmethod
     def create(cls, cfg: dict, run_dir: str | Path) -> "Experiment":

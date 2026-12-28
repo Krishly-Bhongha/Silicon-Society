@@ -26,12 +26,27 @@ template <class T>
 nb::ndarray<nb::numpy, T, nb::ndim<1>> wview(std::vector<T>& v) {
     return {v.data(), {v.size()}, nb::handle()};
 }
+// Read-only [n][k] view of a flat table.
+template <class T>
+nb::ndarray<nb::numpy, const T, nb::ndim<2>> table(const std::vector<T>& v, std::size_t k) {
+    return {v.data(), {v.size() / k, k}, nb::handle()};
+}
 }  // namespace
 
 NB_MODULE(_core, m) {
     m.doc() = "Silicon Society simulator core (C++).";
 
     m.def("build_info", &build_info);
+
+    {
+#define X(name) #name,
+        const std::vector<std::string> flows = {SILSOC_ENERGY_FLOWS(X)};
+        m.attr("LIFE_COLUMNS") = nb::cast(std::vector<std::string>{SILSOC_ENERGY_FLOWS(X) SILSOC_LIFE_COLUMNS(X)});
+        m.attr("RECENT_COLUMNS") = nb::cast(flows);
+        m.attr("DECISION_COLUMNS") = nb::cast(std::vector<std::string>{SILSOC_DECISION_COLUMNS(X)});
+        m.attr("BIRTH_FAILS") = nb::cast(std::vector<std::string>{SILSOC_BIRTH_FAILS(X)});
+#undef X
+    }
 
     // Accepts a contiguous 1-D float32 CPU array and fills it in place (zero copy).
     // .noconvert() is essential for every OUTPUT buffer: without it nanobind
@@ -290,6 +305,25 @@ NB_MODULE(_core, m) {
             }
             return out;
         })
+        // Measurements (tally.hpp). Column names: the module's LIFE_COLUMNS and so on.
+        .def_prop_ro("life", [](const World& w) { return table(w.measures().life, tally::kColumns); }, ri)
+        .def_prop_ro("recent", [](const World& w) { return table(w.measures().recent, tally::kFlows); }, ri)
+        .def_prop_ro("decision", [](const World& w) { return table(w.measures().decision, decision::kColumns); }, ri)
+        .def_prop_ro("life_total", [](const World& w) { return view(w.measures().total); }, ri)
+        .def_prop_ro("birth_fails", [](const World& w) { return view(w.measures().birth_fails); }, ri)
+        // (compute committed, victim's guard), in the order of strikes_last
+        .def_prop_ro("strike_details_last", [](const World& w) {
+            nb::list out;
+            for (const auto& s : w.strike_details_last()) out.append(nb::make_tuple(s.flops, s.guard));
+            return out;
+        })
+        .def("save_measures", [](const World& w) {
+            const auto s = w.save_measures();
+            return nb::bytes(reinterpret_cast<const char*>(s.data()), s.size());
+        })
+        .def("load_measures", [](World& w, nb::bytes b) {
+            w.load_measures(reinterpret_cast<const std::uint8_t*>(b.c_str()), b.size());
+        }, nb::arg("data"))
         .def("save_state", [](const World& w) {
             const auto s = w.save_state();
             return nb::bytes(reinterpret_cast<const char*>(s.data()), s.size());

@@ -43,6 +43,7 @@ python scripts/run_experiment.py configs/stage1.yaml --out C:\silsoc-runs\stage1
 python scripts/run_experiment.py --resume C:\silsoc-runs\stage1-s0     # after Ctrl+C or a crash
 python scripts/run_experiment.py --replay C:\silsoc-runs\stage1-s0 --out C:\silsoc-runs\stage1-s0-replay
 python scripts/run_experiment.py --plot C:\silsoc-runs\stage1-s0
+python scripts/run_experiment.py --stats C:\silsoc-runs\stage1-s0     # learning, energy, deaths, births
 ```
 
 A resumed run continues bit-identically. Each run directory holds its full settings, code
@@ -67,7 +68,7 @@ The Stage 1 plan and its rules: `docs/stage1_plan.md`.
 | `sim/bindings/` | nanobind module `silsoc._core` (thin translation layer only) |
 | `silsoc/sensors/` | Windows power + NVML readers, inflow mapping, trace record/replay |
 | `silsoc/env.py` | `SiliconEnv`: one live world + feed, batched observation/action buffers |
-| `silsoc/analysis/` | Null-model policies (random, scripted forager; comparison only), skill assay, plots from run logs |
+| `silsoc/analysis/` | Null-model policies (random, scripted forager; comparison only), skill assay, plots and life statistics from run logs |
 | `silsoc/brains/` | Per-agent brains batched by spec (CUDA graphs), analytic FLOP counter, `BrainPool` policy |
 | `silsoc/genome.py` | The heritable part of an agent: brain spec, reward weights, learning rate, mutation scale, reproduction mode, kin tag; lineage ids |
 | `silsoc/evolution/` | Inheritance with mutation (Lamarckian weights, brain resizing per gate), lineage and diversity measures |

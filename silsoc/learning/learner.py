@@ -60,6 +60,9 @@ class Learner:
         self.reward_scale = 1.0 - cfg.gamma
         self.last_stats: dict[str, float] = {}
         self._alive = np.asarray(w.agent_alive).astype(bool).copy()
+        # For the logger (None: not kept): ("chunk", slots, replaced an unlearned one?) and
+        # ("update", one dict per agent). Read after every tick.
+        self.events: list | None = None
 
     # ---- reward signals ----
     def signals(self, agents: np.ndarray) -> np.ndarray:
@@ -87,12 +90,15 @@ class Learner:
                     "item": env.item[idx], "qty": env.qty[idx]}
             obs = np.asarray(env.obs)[idx]
             mask = np.asarray(env.mask)[idx]
+            had_job = ro.job >= 0
             done = ro.record(idx, obs, mask, acts, pool.last_logp[idx], pool.last_value[idx], h_before)
             if len(done):
                 c = self.cfg
                 cost = np.array([update_flops(pool.spec_of[int(a)], c.steps, c.epochs, c.piece)
                                  for a in done], dtype=np.float64)
                 self.budget.start(done, cost)
+                if self.events is not None:
+                    self.events.append(("chunk", done, had_job[done]))
 
         # Actions first: Take, Attack and Guard spend this tick's spare compute, and
         # learning gets what is left. The other way round, an agent saving for an update
@@ -146,6 +152,8 @@ class Learner:
                     out = self._graph_update(spec, n, P, m, v, b.adam_t[rows], b.lr[rows], batch)
                 else:
                     out = ppo_update(spec, P, m, v, b.adam_t[rows], b.lr[rows], batch, cfg)
+                if self.events is not None:
+                    self._report(group, P, out, data["rew"])
                 for k in b.P:
                     b.P[k][rows] = out["P"][k][:n]
                     b.adam_m[k][rows] = out["adam_m"][k][:n]
@@ -158,6 +166,20 @@ class Learner:
                               for k in ("pg_loss", "v_loss", "entropy", "approx_kl", "clip_frac")})
         if stats:
             self.last_stats = {k: float(np.mean([s[k] for s in stats])) for k in stats[0]}
+
+    def _report(self, group: list[int], P: dict, out: dict, rew: np.ndarray) -> None:
+        """One event per updated agent. weight_step: |new - old| / |old|, comparable with the
+        mutation step in the births table."""
+        n = len(group)
+        def sq(x):
+            return x.flatten(1).pow(2).sum(1)
+        step = (sum(sq(out["P"][k][:n] - P[k]) for k in P) / sum(sq(P[k]) for k in P).clamp(min=1e-30)).sqrt()
+        keys = ("pg_loss", "v_loss", "entropy", "approx_kl", "clip_frac")
+        rows = torch.stack([step, *(out[k][:n].float() for k in keys)]).cpu().numpy()   # one transfer
+        for i, a in enumerate(group):
+            self.events.append(("update", {
+                "slot": a, "cost_flops": float(self.budget.cost[a]), "weight_step": float(rows[0, i]),
+                "chunk_reward": float(rew[i].sum()), **{k: float(rows[j + 1, i]) for j, k in enumerate(keys)}}))
 
     @property
     def graph_memory(self) -> int:

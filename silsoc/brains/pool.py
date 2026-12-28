@@ -25,6 +25,12 @@ def child_reserve(spec: BrainSpec) -> int:
     return memory_bytes(BrainSpec(HIDDEN_SIZES[i], spec.depth))
 
 
+def relative_step(old: dict, new: dict) -> float:
+    """Size of a weight change, relative to the weights: |new - old| / |old|."""
+    d = sum(float((new[k] - old[k]).pow(2).sum()) for k in old)
+    return (d / max(sum(float(t.pow(2).sum()) for t in old.values()), 1e-30)) ** 0.5
+
+
 class MemoryBudgetExceeded(RuntimeError):
     """A brain would not fit the world's memory budget (a birth must then fail)."""
 
@@ -75,8 +81,11 @@ class BrainPool:
         self.lineage: dict[int, tuple] = {}
         self.births = 0
         self.verb_total = np.zeros(int(L.Verb.Count.value), np.int64)   # decisions per verb so far
-        # Births and deaths for the logger, as (tick, "birth" | "death", genome). None: not kept.
+        # Births and deaths for the logger, as (tick, "birth" | "death", genome, slot, extra).
+        # extra (births): (id of the parent whose weights it got, size of the mutation relative
+        # to those weights; nan if the brain changed size). None: not kept.
         self.events: list | None = None
+        self._origin: dict[int, tuple] = {}   # extra of children not yet added
         self.world.memory_free = float(self.memory_budget)
 
     # ---- membership ----
@@ -123,7 +132,8 @@ class BrainPool:
         self.world.set_repro_mode(agent, genome.repro_mode)
         self.world.set_kin_tag(agent, genome.kin_tag)
         if self.events is not None:
-            self.events.append((int(self.world.tick_count), "birth", genome))
+            self.events.append((int(self.world.tick_count), "birth", genome, agent,
+                                self._origin.pop(wid, (0, 0.0))))
         self.world.set_child_mem(agent, float(child_reserve(spec)))
         self.world.memory_free = float(self.memory_budget - self.memory_used)
 
@@ -131,7 +141,7 @@ class BrainPool:
         spec = self.spec_of.pop(agent)
         genome = self.genome_of.pop(agent)
         if self.events is not None:
-            self.events.append((int(self.world.tick_count), "death", genome))
+            self.events.append((int(self.world.tick_count), "death", genome, agent, None))
         self.reward_w[agent] = 0.0
         self.last_h[agent] = 0.0
         self.memory_used -= memory_bytes(spec)
@@ -189,6 +199,11 @@ class BrainPool:
         k = int(self.evo_rng.integers(len(parents)))   # whose weights (one parent, 4.8)
         params = child_weights(parents[k][1], genomes[k].spec, g, self.evo_rng,
                                _mix(self.seed, int(w.agent_id[slot])))
+        if self.events is not None:
+            step = float("nan")
+            if g.spec == genomes[k].spec:
+                step = relative_step(parents[k][1], params)
+            self._origin[int(w.agent_id[slot])] = (genomes[k].genome_id, step)
         import dataclasses
         g = dataclasses.replace(
             g, genome_id=int(w.agent_id[slot]), parents=tuple(x for x in (pa, pb) if x),

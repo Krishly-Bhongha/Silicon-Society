@@ -39,7 +39,7 @@ DEFAULTS = {
                     "gpu_temp_c": 45.0},
     },
     "logging": {
-        "metrics_every": 10, "agents_every": 500, "weights_every": 5_000, "weights_sample": 16,
+        "metrics_every": 10, "agents_every": 500, "decisions_every": 50, "weights_every": 5_000, "weights_sample": 16,
         "checkpoint_every": 10_000, "keep_checkpoints": 2,
     },
 }

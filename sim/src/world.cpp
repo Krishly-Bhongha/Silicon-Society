@@ -1,6 +1,7 @@
 #include "silsoc/world.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -58,6 +59,14 @@ World::World(const WorldParams& p)
     agents_.recv_damage.assign(m, 0.0);
     agents_.stolen.assign(m, 0.0);
     agents_.kin_tag.assign(static_cast<std::size_t>(m) * layout::kKinDims, 0.0f);
+    measures_.life.assign(m * tally::kColumns, 0.0);
+    measures_.recent.assign(m * tally::kFlows, 0.0);
+    measures_.flow.assign(m * tally::kFlows, 0.0);
+    measures_.decision.assign(m * decision::kColumns, -1);
+    measures_.total.assign(tally::kColumns, 0.0);
+    measures_.birth_fails.assign(birth_fail::kReasons, 0);
+    measures_.thinking.assign(m, 0.0);
+    measures_.fighting.assign(m, 0.0);
 
     using namespace layout;
     obs_.assign(m * kEntities * kFeatures, 0.0f);
@@ -161,6 +170,14 @@ void World::init_slot(int slot, int site, double energy, double share) {
     std::fill_n(agents_.kin_tag.begin() + static_cast<std::size_t>(slot) * layout::kKinDims,
                 layout::kKinDims, 0.0f);
     clear_observation(slot);
+    const auto s = static_cast<std::size_t>(slot);  // a new life starts with empty records
+    std::fill_n(measures_.life.begin() + s * tally::kColumns, tally::kColumns, 0.0);
+    std::fill_n(measures_.recent.begin() + s * tally::kFlows, tally::kFlows, 0.0);
+    std::fill_n(measures_.flow.begin() + s * tally::kFlows, tally::kFlows, 0.0);
+    std::fill_n(measures_.decision.begin() + s * decision::kColumns, decision::kColumns, -1);
+    measures_.thinking[s] = measures_.fighting[s] = 0;
+    book(slot, tally::born_energy, energy);
+    book(slot, tally::born_share, share);
 }
 
 void World::set_repro_mode(int a, int mode) {
@@ -197,6 +214,7 @@ void World::kill(int a) {
     // Death (4.3): the agent's whole share becomes unowned salvage at its host.
     sites_.salvage[agents_.site[a]] += agents_.share[a];
     cur_.share_to_salvage += agents_.share[a];
+    book(a, tally::share_at_death, agents_.share[a]);
     agents_.share[a] = 0;
     agents_.progress[a] = 0;
     agents_.decided[a] = 0;
@@ -275,7 +293,10 @@ void World::think() {
         if (!agents_.alive[a] || agents_.dest[a] >= 0) continue;  // migrating: progress pauses
         // A new decision begins: snapshot what the agent perceives now. It will act on
         // this snapshot when the decision completes, however many ticks that takes.
-        if (agents_.progress[a] == 0.0) observe(a, at_site);
+        if (agents_.progress[a] == 0.0) {
+            observe(a, at_site);
+            measures_.decision[static_cast<std::size_t>(a) * decision::kColumns + decision::seen_tick] = tick_;
+        }
         const double need = agents_.decision_cost[a] - agents_.progress[a];
         const double room = std::max(0.0, allocation_flops(a) - agents_.flops_used[a]);
         if (room >= need) {
@@ -285,11 +306,14 @@ void World::think() {
             agents_.progress[a] = 0;
             agents_.decided[a] = 1;
             ++cur_.decisions;
+            measures_.thinking[a] += need;
+            book(a, tally::decisions, 1);
         } else {
             // Not enough this tick: spend the whole allocation on the decision
             // (real work in progress, not banked capacity).
             agents_.flops_used[a] += room;
             agents_.progress[a] += room;
+            measures_.thinking[a] += room;
         }
     }
     thought_this_tick_ = true;
@@ -323,6 +347,8 @@ void World::resolve_reclaims() {
         agents_.share[a] += got;
         agents_.energy[a] -= pay;
         cur_.share_reclaimed += got;
+        book(a, tally::share_reclaimed, got);
+        book(a, tally::out_reclaiming, pay);
         cur_.reclaim_energy += pay;
         cur_.drained += pay;  // reclaim work is drained energy and becomes heat here
         add_heat(s, pay);
@@ -395,11 +421,42 @@ void World::agents_physics() {
         cur_.drained += paid;
         cur_.flops += flops;
         add_heat(s, paid);
+        {   // records: the drain split by purpose (an agent that runs dry pays every part
+            // in proportion), and the compute split by use (learning is what is left)
+            const double part = d.total() > 0 ? paid / d.total() : 0.0;
+            const double w = agents_.wear_rev[a] + agents_.wear_irr[a];
+            const double body = d.idle / (1.0 + bp.wear_a * w);
+            const double think = measures_.thinking[a], fight = measures_.fighting[a];
+            double learn = flops - think - fight;
+            if (learn < 1e-9 * flops) learn = 0;  // rounding of the subtraction
+            const double price = params_.compute.energy_per_flop * part;
+            book(a, tally::out_body, body * part);
+            book(a, tally::out_wear, (d.idle - body) * part);
+            book(a, tally::out_leak, d.leak * part);
+            book(a, tally::out_thinking, think * price);
+            book(a, tally::out_learning, learn * price);
+            book(a, tally::out_fighting, fight * price);
+            book(a, tally::flops_owned, alloc);
+            book(a, tally::flops_thinking, think);
+            book(a, tally::flops_learning, learn);
+            book(a, tally::flops_fighting, fight);
+            book(a, tally::ticks, 1);
+            if (agents_.dest[a] >= 0) book(a, tally::ticks_migrating, 1);
+            if (learn > 0) book(a, tally::ticks_learning, 1);
+            measures_.thinking[a] = measures_.fighting[a] = 0;
+            static const double fade = std::pow(0.5, 1.0 / 50.0);
+            for (int c = 0; c < tally::kFlows; ++c) {
+                const auto i = static_cast<std::size_t>(a) * tally::kFlows + c;
+                measures_.recent[i] = measures_.recent[i] * fade + measures_.flow[i];
+                measures_.flow[i] = 0;
+            }
+        }
 
         // Worn hardware loses compute: a fraction of the share becomes salvage here (4.3).
         const double w = agents_.wear_rev[a] + agents_.wear_irr[a];
         const double lost = agents_.share[a] * std::min(1.0, params_.compute.wear_share_loss * w);
         agents_.share[a] -= lost;
+        book(a, tally::share_worn, lost);
         sites_.salvage[s] += lost;
         cur_.share_to_salvage += lost;
 
@@ -639,6 +696,27 @@ std::uint64_t World::state_hash() const {
     ar.f.pod(graph_.hash());
     const_cast<World*>(this)->visit_state(ar);  // HashArchive only reads
     return ar.f.h;
+}
+
+template <class Ar>
+void World::visit_measures(Ar& ar) {
+    ar.fixed(measures_.life);
+    ar.fixed(measures_.recent);
+    ar.fixed(measures_.decision);
+    ar.fixed(measures_.total);
+    ar.fixed(measures_.birth_fails);
+}
+
+std::vector<std::uint8_t> World::save_measures() const {
+    SaveArchive ar;
+    const_cast<World*>(this)->visit_measures(ar);  // SaveArchive only reads
+    return std::move(ar.out);
+}
+
+void World::load_measures(const std::uint8_t* data, std::size_t size) {
+    if (size != save_measures().size()) throw std::runtime_error("load_measures: wrong size");
+    LoadArchive ar{data, size};
+    visit_measures(ar);
 }
 
 std::vector<std::uint64_t> World::state_header() const {

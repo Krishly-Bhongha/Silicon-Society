@@ -1,9 +1,10 @@
-"""Run, resume, replay or plot an experiment (step 11).
+"""Run, resume, replay, plot or summarise an experiment (step 11).
 
     python scripts/run_experiment.py configs/stage1.yaml --out runs/stage1-s0 --seed 0
     python scripts/run_experiment.py --resume runs/stage1-s0
     python scripts/run_experiment.py --replay runs/stage1-s0 --out runs/stage1-s0-replay
     python scripts/run_experiment.py --plot runs/stage1-s0
+    python scripts/run_experiment.py --stats runs/stage1-s0
 
 Ctrl+C stops after the current tick and saves; --resume continues from there exactly.
 """
@@ -37,18 +38,24 @@ def main() -> None:
     ap.add_argument("--resume", type=Path)
     ap.add_argument("--replay", type=Path)
     ap.add_argument("--plot", type=Path)
+    ap.add_argument("--stats", type=Path, help="learning, energy, deaths and births of a recorded run")
     a = ap.parse_args()
-    if sum(x is not None for x in (a.config, a.resume, a.replay, a.plot)) != 1:
-        ap.error("give exactly one of: a config, --resume, --replay, --plot")
-    if (a.resume or a.plot) and any(x is not None for x in (a.out, a.seed, a.ticks)):
-        ap.error("--resume and --plot take no --out, --seed or --ticks")
-    if not (a.resume or a.plot) and a.out is None:
+    if sum(x is not None for x in (a.config, a.resume, a.replay, a.plot, a.stats)) != 1:
+        ap.error("give exactly one of: a config, --resume, --replay, --plot, --stats")
+    if (a.resume or a.plot or a.stats) and any(x is not None for x in (a.out, a.seed, a.ticks)):
+        ap.error("--resume, --plot and --stats take no --out, --seed or --ticks")
+    if not (a.resume or a.plot or a.stats) and a.out is None:
         ap.error("--out is required")
 
     if a.plot:
         from silsoc.analysis.plots import plot_run
         for p in plot_run(a.plot):
             print(p)
+        return
+
+    if a.stats:
+        from silsoc.analysis.lives import format_summary, summary
+        print(format_summary(summary(a.stats)))
         return
 
     from silsoc.experiment import Experiment

@@ -26,7 +26,7 @@ BUSY = {
               "conflict": {"enabled": True, "toughness": 1e4}, "compute": {"budget_flops": 6e7}},
     "learning": {"steps": 8, "piece": 4, "epochs": 2, "round_ticks": 4},
     # 45 is not a multiple of metrics_every: checkpoints cut metrics intervals in two
-    "logging": {"metrics_every": 10, "agents_every": 30, "weights_every": 50, "weights_sample": 4,
+    "logging": {"metrics_every": 10, "agents_every": 30, "decisions_every": 5, "weights_every": 50, "weights_sample": 4,
                 "checkpoint_every": 45},
 }
 
@@ -53,7 +53,7 @@ def assert_same_run(a: Experiment, b: Experiment) -> None:
     assert a.pool.rng.bit_generator.state == b.pool.rng.bit_generator.state
     assert a.pool.evo_rng.bit_generator.state == b.pool.evo_rng.bit_generator.state
     for name in TABLES:
-        if name == "perf":
+        if name == "perf" or (name == "updates" and a.learner is None):
             continue
         p, q = read_table(a.dir, name).to_pydict(), read_table(b.dir, name).to_pydict()
         assert p.keys() == q.keys()
@@ -175,7 +175,7 @@ def test_damaged_or_foreign_state_is_refused_unchanged(full):
 # ---- logs -------------------------------------------------------------------------------
 
 def test_logging_does_not_change_the_run(full, tmp_path):
-    quiet = {"metrics_every": 1000, "agents_every": 1000, "weights_every": 0, "checkpoint_every": 1000}
+    quiet = {"metrics_every": 1000, "agents_every": 1000, "decisions_every": 1000, "weights_every": 0, "checkpoint_every": 1000}
     b = Experiment.create(config(logging=quiet), tmp_path / "q")
     b.run()
     assert b.world.state_hash() == full.world.state_hash()
